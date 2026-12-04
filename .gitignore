@@ -1,0 +1,9 @@
+/.build-tmp/
+/bin/
+/runs/*
+!/runs/multiscale-fidelity-50/
+/runs/multiscale-fidelity-50/*
+!/runs/multiscale-fidelity-50/input_fidelity50_primitives15_solver.json
+__pycache__/
+*.py[cod]
+*.bak-*

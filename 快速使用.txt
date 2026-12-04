@@ -1,0 +1,78 @@
+桌游装箱工具 · Windows x64
+
+两个程序可在工具目录直接运行。换一款游戏时，以 examples/small_demo.json 为模板填写盒内尺寸、配件外形和数量，长度单位是 mm。
+
+从零搜索
+  .\bin\cavity-packer.exe --input .\examples\small_demo.json --output .\runs\demo --threads 2 --time 5
+  查看输出目录里的 result.json、summary.txt 和 preview.scad。
+  同一输入可以用 --resume .\runs\demo\checkpoint.json 接着搜索。
+
+三面贴合搜索（长方体）
+  .\bin\cavity-packer.exe --three-face --input .\examples\three_face_four_boxes.json --output .\runs\three-face-four-boxes --threads 4 --time 3600
+  每次放件用底面和两组相互垂直的侧面接触来求坐标。底面贴箱底或已放配件，侧面贴箱壁或已放配件。
+  相切但重叠面积为零的摆法无效。min_face_overlap_ratio 控制待放配件每个接触面的最小面积比例，默认 0.5。
+  长方体按几何去掉同形朝向。整体水平旋转或镜像后的等价摆法合并。各阶段内可以自由改变放件次序。
+  result.json 列出完整摆法，preview.scad 用 Show 切换。搜索空间限于三面精确贴合、正交姿态。
+  min_down_face_area_mm2 可限定朝下面面积，默认 0。strict_lid_limit 为 true 时，总高必须严格小于盒深加顶盖限高。
+  时间是预算上限。到时保留尚未处理的状态和接触组合游标，用相同输入和 --three-face --resume <checkpoint.json> 续跑。
+  三面模式使用自己的搜索规则，束宽、网格步长和方案数上限适用于普通搜索模式。
+
+三面贴合搜索（平面版图与多层收纳）
+  .\bin\cavity-packer.exe --face-tiling --input .\examples\tangram_square.json --output .\runs\tangram-square --threads 4 --time 3600
+  底面贴箱底。相对边法线决定旋转角，两组不平行的边线求交以确定平面位置。
+  侧面重叠比例由 min_face_overlap_ratio 控制。allow_flip 决定形状能否翻面。
+  对照输入 examples/tangram_square_endpoint.json 开启 allow_endpoint_anchor。允许用一组宽边贴合加端点对齐确定平面位置。
+  默认使用单层等厚的多边形，可含凹边和孔洞。输出 SCAD 保留孔洞。
+  多层混合测试使用 examples/tangram_four_boxes.json。allow_layers 允许以已放配件顶面确定高度；floor_only 将指定配件约束在盒底。
+  长方体可换朝下面，多边形拉伸件仍平放。上层检查真实底面交叠并按高度区间判断侧面接触和碰撞。
+  min_support_overlap_ratio 控制单个下方配件覆盖待放件底面的最小面积比例，默认 0.1。
+  min_wall_overlap_ratio 可单独配置箱壁侧面重叠比例。超出盒沿的部分不计入箱壁接触面积。
+  30% 箱壁接触对照输入为 examples/tangram_four_boxes_rim_overlap.json。
+  打乱顺序的 33 mm 方盒测试见 examples/tangram_boxes_shuffled_33mm_2mm.json。
+  in_square_group 标记拼板件。square_group_side_mm 指定同层方形外框。square_group_wall_band 从两侧墙的接触容差求可行位置区间，并选区间中点作为代表。
+  contact_tol_mm 是法向接触判定上限，不参与互相穿透或越界判断。33 mm 测试的拼板四边距真实盒壁 1.5 mm。
+  35 mm 测试见 examples/tangram_boxes_shuffled_35mm_2mm.json。若相对两壁无法同时达到容差，方形拼板取靠相邻两壁区间中点。
+  examples/tangram_boxes_shuffled_35mm_assembly.json 是几何对照，使用拼板自身方框作为定位条件。它的边界只用于拼板，并非实体盒壁。
+  35 mm 的三面优先与最近第三面测试见 examples/tangram_boxes_shuffled_35mm_nearest_third.json。
+  min_contact_faces=2 启用三面优先。首件仍靠底面及两侧定位。后续只有两面时，程序解出符合投影、盒界、避碰和支撑约束的位置区间，对各区间直接取最靠近第三个真实面的位置。
+  三面优先模式默认 rank_wide_side_contacts=true。侧面有正面积重叠即可纳入候选，达到 min_face_overlap_ratio（默认 0.5）或箱壁自己的比例时优先搜索。设为 false 可恢复旧的硬门槛。
+  max_anchor_faces_per_part 可限制每件用于定位的真实侧面数量，默认 0 表示全用。碰撞与支撑始终使用完整轮廓。
+  改变接触策略需要从空盒搜索，原检查点缺少新策略新增的候选。
+  third_face_gap_mm 记录第三面的法向间距。超过接触容差的摆位仍可作为后续分支。搜索结果受所选定位面和接触策略范围限制。
+  first_solution_only 启用深度优先并在首个解处结束。--threads 指定线程数，工作线程共享全局去重表并分取待搜分支，同一首件的后续分支可分给多个线程。
+  并行首解搜索每 15 秒记录活动线程和搜索进度。平面版图模式保存 checkpoint.bin，同一输入可用 --resume 恢复。
+  --face-tiling 默认每 300 秒请求一次检查点。工作线程完成当前候选批次后保存并继续；长批次和磁盘写入会延后保存。
+  --checkpoint-every-sec 可调整间隔，设为 0 时仅保留原有的分层及退出保存。--no-checkpoint 关闭全部检查点写入。
+  --debug-profile 在深度优先搜索的检查点及结束时记录阶段计时。阶段时间互不重叠，并在各线程之间相加。结果另外记录检查点读写的墙钟时间。
+  旧面接触检查点 checkpoint.json 可逐条读入并转换。用 --face-tiling --input <原输入> --resume <旧检查点> --output <新目录> --convert-checkpoint 生成 checkpoint.bin。
+  lazy_candidate_batch=1 让三面首解搜索每通过一个摆位就尝试下一件。lazy_priority_types 可按 ID 设置优先配件。
+  此模式按配件优先级尝试，回退时复用已整理的接触和碰撞检查，检查点记录每个待搜状态的生成位置。切换搜索模式后从空盒运行。
+  geometric_packing=true 启用几何装箱，按原始轮廓检查碰撞、盒界和高度，支撑和侧面接触不作为淘汰条件。
+  同时设 nominal_three_contacts=true 可启用三面定位。一个真实水平面确定高度，较大的侧面确定旋转，两块不平行的侧面共同解出唯一的平移。contact_tol_mm 用于核验接触。这个设置改变候选集合，需要使用同设置生成的新检查点。
+  几何装箱开启 rectangular_cavity_filter 时，先按候选高度和朝向排除确定会碰撞的平移区域，再解剩余区域内的接触条件。只改变最后一件摆位的布局可复用前面配件的空间计算。
+  --largest-remaining-cavity-prune 用连通空腔的体积上界筛选剩余体积最大的配件。上下相邻层的自由区域有正面积重叠时，合并计入体积。
+  --largest-remaining-cavity-shape-prune 同时比较空腔截面与配件的最小宽度、最大跨度、面积和可用高度。尺寸不足才剪枝。尺寸通过的摆位由原有接触与碰撞流程检查。
+  --largest-remaining-cavity-exact-prune 在通过上述两道筛选后，根据实际多边形轮廓求二维自由空间、Minkowski 禁区和临界角。临界角来自支持线的平行、重合或共点事件。接触位置允许保留。
+  真实多边形剪枝按实际计算时限停止。先用配件内部的圆做全角度排除，再尝试完整的临界角判定。时间用尽或无法完成时会保留分支。结果记录投影数、内部圆排除数、超时和剪枝次数。
+  --cavity-proof-ms N 设置每个布局共享的真实轮廓检查预算，默认 150 毫秒。设为 0 时沿用整次搜索的剩余时间。与 --largest-remaining-cavity-exact-prune 一起使用。
+  形状剪枝默认关闭。比较剪枝效果时，应让各次运行从同一个未经过剪枝的检查点续搜。旧版体积剪枝可能低估跨层空腔，启用过该旧剪枝的检查点保留的分支可能不完整。
+  接触面按共享的筛选单元配对。结果的 cavity_screen.visited_contact_pairs 统计实际枚举的配对，rejected_contact_pairs 统计通过索引跳过的配对。
+  三面定位先用水平接触的重叠面积上界裁剪筛选单元，再配对侧面。候选仍须通过真实轮廓的面积检查。cavity_screen.rejected_horizontal_checks 统计这一步直接排除的朝向。
+  几何装箱开启 rank_wide_side_contacts 时，碰撞轮廓、侧向及水平接触条件完全相同可复用已判定没有候选的朝向。此复用也适用于不同布局。
+  batch_by_part=true 将同一布局的各个剩余类型分别排队。每次给一种类型约 2 秒计算候选，未完成的任务保存游标后排回队列；新布局轮换起始类型。
+  共享队列每次取当前最深的待处理任务。本地最多连续处理八个批次。日志分别记录浅层回退、同层换分支和候选让出的次数。
+  几何分批搜索可用 --defer-type ID 将指定配件的插入任务排在其他配件之后，等其他配件放齐后再优先完成它们。完整方案仍须包括这些配件。续跑时可为同一检查点选择此参数。
+  此模式可继续读取 FACECP19，新的检查点写成 FACECP20。旧输入的 priority_types 仍用于解释旧游标的位置。improve_after_solution=true 在找到完整解后继续找更低的解。
+  --verify-layout <摆位文件> 用输入的配件轮廓验收已有方案。文件格式见 runs/seti-known-layout-regression/reference.json。普通搜索仍从空盒生成候选。
+
+验证已有摆位
+  .\bin\local-repack.exe --input .\examples\small_demo.json --seed .\examples\small_demo_seed.json --output .\runs\verified --verify-only
+
+沿输入坐标的 Z 轴压实已有摆位
+  .\bin\local-repack.exe --input .\examples\small_demo.json --seed .\examples\small_demo_seed.json --output .\runs\compacted --compact-only
+  地板是 Z=0。压实方向随输入坐标定义，实际装盒朝向由输入决定。
+  要做局部重新摆放，去掉 --compact-only 并设定 --time 秒数。
+
+输入支持长方体、有孔的拉伸多边形和圆柱包络。复杂 STL 需要先转成可计算的外形。程序检查几何碰撞、越界和插入时的接触。重心、纸盒公差和实物取放可另做检查。
+
+随附 C++ 源码。需要重编译时，可用 MinGW g++ 运行 .\build.ps1，或用 -Compiler 指定 g++.exe 的路径。

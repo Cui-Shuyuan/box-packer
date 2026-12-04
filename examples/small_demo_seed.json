@@ -1,0 +1,44 @@
+{
+  "placements_in_valid_insertion_order": [
+    {
+      "type_id": "public-board",
+      "version_id": "default",
+      "orientation_index": 0,
+      "position_mm": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "type_id": "fixed-box-a",
+      "version_id": "default",
+      "orientation_index": 0,
+      "position_mm": [
+        0,
+        70,
+        0
+      ]
+    },
+    {
+      "type_id": "fixed-box-a",
+      "version_id": "default",
+      "orientation_index": 0,
+      "position_mm": [
+        120,
+        0,
+        0
+      ]
+    },
+    {
+      "type_id": "adjustable-container",
+      "version_id": "valid-40x30x20",
+      "orientation_index": 0,
+      "position_mm": [
+        0,
+        0,
+        30
+      ]
+    }
+  ]
+}

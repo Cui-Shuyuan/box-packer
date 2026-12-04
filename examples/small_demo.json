@@ -1,0 +1,63 @@
+{
+  "input_version": "small-demo-v1",
+  "box": { "inner_size_mm": [160, 120, 40], "max_lid_mm": 10 },
+  "search": {
+    "threads": 8,
+    "time_budget_sec": 5,
+    "beam_width": 48,
+    "max_candidates_per_state": 256,
+    "probe_candidates": 48,
+    "max_expansions": 0,
+    "max_solutions": 3,
+    "max_local_states": 16,
+    "sample_step_mm": 1.0,
+    "contact_tol_mm": 0.05,
+    "collision_eps_mm": 0.000001,
+    "point_distinct_eps_mm": 0.001,
+    "angle_step_deg": 90,
+    "memory_budget_mb": 256,
+    "checkpoint_every_layers": 1,
+    "max_states_per_height_bucket": 2,
+    "seed": 7
+  },
+  "parts": [
+    {
+      "id": "public-board",
+      "name": "Public board placeholder",
+      "quantity": 1,
+      "phase": "public_board",
+      "group": "public",
+      "geometry": { "type": "box", "size_mm": [100, 70, 5] },
+      "angles_deg": [0, 90]
+    },
+    {
+      "id": "fixed-box-a",
+      "name": "Fixed closed container A",
+      "quantity": 2,
+      "phase": "fixed_box",
+      "group": "fixed",
+      "geometry": { "type": "box", "size_mm": [40, 30, 20] },
+      "angles_deg": [0, 90]
+    },
+    {
+      "id": "adjustable-container",
+      "name": "Adjustable closed container with validated size versions",
+      "quantity": 1,
+      "phase": "adjustable_box",
+      "group": "adjustable",
+      "adjustable": {
+        "required_volume_ml": 12.0,
+        "min_inner_mm": [26, 18, 14],
+        "wall_mm": 1.5,
+        "bottom_mm": 2.0,
+        "lid_mm": 1.5,
+        "note": "Closed external solid; no nesting."
+      },
+      "versions": [
+        { "id": "too-small", "geometry": { "type": "box", "size_mm": [22, 16, 12] } },
+        { "id": "valid-40x30x20", "geometry": { "type": "box", "size_mm": [40, 30, 20] } }
+      ],
+      "angles_deg": [0, 90]
+    }
+  ]
+}

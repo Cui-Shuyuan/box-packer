@@ -1,0 +1,8104 @@
+// Prismatic packing from a bottom contact and two lateral face contacts.
+// The bottom fixes Z; lateral supporting lines determine XY and yaw.
+namespace face_tiling {
+static constexpr double geometric_epsilon = 1e-7;
+static constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/v17";
+#include "face_sweep.hpp"
+#include "face_polynomial.hpp"
+#include "face_contact_bands.hpp"
+#include "face_cavity_filter.hpp"
+#include "face_cavity_shape.hpp"
+#include "face_cavity_nofit.hpp"
+#include "face_profile.hpp"
+
+using TileKey=vector<int64_t>;
+struct HashedTileKey {
+    TileKey values;
+    uint64_t hash=1469598103934665603ULL;
+    explicit HashedTileKey(TileKey key) : values(move(key)) {
+        for (int64_t value : values) hash=(hash^static_cast<uint64_t>(value))*1099511628211ULL;
+    }
+};
+using SharedTileKey=shared_ptr<const HashedTileKey>;
+
+struct Tile {
+    size_t type;
+    shared_ptr<const Poly> geometry;
+    SharedTileKey exact_key;
+    double z, height;
+    optional<double> third_gap;
+    int preferred_side_contacts=0;
+    double side_overlap_score=0;
+    Vec2 lo, hi;
+    double footprint_area=0;
+    // Optional source pose for the cached polynomial collision proof.
+    bool has_profile_pose=false;
+    size_t profile_form_index=0;
+    double profile_c=0,profile_s=0;
+    Vec2 profile_origin{};
+
+    Tile(size_t type_,Poly poly,double z_,double height_,optional<double> gap=nullopt,
+         int preferred=0,double overlap=0)
+        : type(type_),geometry(make_shared<const Poly>(move(poly))),z(z_),height(height_),
+          third_gap(gap),preferred_side_contacts(preferred),side_overlap_score(overlap) {
+        lo=hi=geometry->outer.front();
+        for (Vec2 point : geometry->outer) {
+            lo.x=min(lo.x,point.x); lo.y=min(lo.y,point.y);
+            hi.x=max(hi.x,point.x); hi.y=max(hi.y,point.y);
+        }
+        footprint_area=poly_area_abs(*geometry);
+    }
+
+    const Poly& poly() const { return *geometry; }
+    double top() const { return z+height; }
+};
+struct Form {
+    Poly poly;
+    double height;
+    vector<SideFace> fitted;
+    vector<cavity_filter::Window> local_cover;
+    cavity_shape::Dimensions cavity_dimensions;
+    optional<cavity_nofit::Pieces> nofit_pieces;
+    double nofit_inner_radius=0;
+    // Candidate-generation features in the same local frame as poly.  Null
+    // means fall back to raw contour edges.
+    shared_ptr<const ContourFeatureSet> contour_features;
+};
+struct FeatureContactSet {
+    vector<ContactPrimitive> primitives;
+    size_t line_count=0,arc_count=0,circle_count=0;
+};
+struct WorldTypedContact {
+    ContactPrimitive primitive;
+    double z=0,top=0;
+    size_t target_uid=0;
+    Vec2 bounds_lo{},bounds_hi{};
+    size_t owner=std::numeric_limits<size_t>::max();
+};
+struct SquareGroup {
+    double side=0, height=0;
+    bool corner_guide=false, wall_band=false, adjacent_wall_band=false;
+    Vec2 origin;
+    vector<bool> members;
+    vector<double> allowed_edge_sums;
+};
+struct Surface : SideFace {
+    double z, top;
+    bool wall;
+    optional<double> physical_wall_offset;
+    size_t owner=std::numeric_limits<size_t>::max();
+};
+using Layout = vector<Tile>;
+struct CavityStats {
+    uint64_t yaws=0, rejected_yaws=0, rejected_pairs=0, rejected_origins=0, prefix_hits=0;
+    uint64_t equivalent_empty_yaws=0, visited_pairs=0, rejected_horizontal_yaws=0;
+    uint64_t moving_cover_cache_hits=0, moving_cover_cache_misses=0;
+};
+
+struct CavityMemo {
+    using Pose = tuple<size_t,size_t,double,double,double>;
+    using Slice = pair<unsigned,vector<pair<shared_ptr<const Poly>,unsigned>>>;
+    using Yaw = tuple<size_t,size_t,size_t,double,double,bool>;
+    using CoverKey = array<uint64_t,4>;
+    static constexpr size_t moving_cover_capacity=8192;
+    Layout prefix;
+    map<Pose,cavity_filter::FreeTranslations> domains;
+    map<Slice,size_t> slice_ids;
+    set<Yaw> empty_yaws;
+    vector<optional<pair<CoverKey,vector<cavity_filter::Window>>>> moving_covers;
+    CavityStats stats;
+
+    template<class Calculate>
+    const vector<cavity_filter::Window>& moving_cover(size_t type,size_t form,double c,double s,
+                                                      Calculate calculate,WorkerProfile* profile) {
+        ProfileScope cache(profile,ProfilePhase::cavity_moving_cover_cache);
+        // These rectangles are local to the rotated form and independent of placement height and layout.
+        const CoverKey key{type,form,bit_cast<uint64_t>(c),bit_cast<uint64_t>(s)};
+        uint64_t hash=1469598103934665603ULL;
+        for (uint64_t value : key) hash=(hash^value)*1099511628211ULL;
+        if (moving_covers.empty()) moving_covers.resize(moving_cover_capacity);
+        auto& slot=moving_covers[(hash^(hash>>32)^(hash>>16))%moving_cover_capacity];
+        if (slot && slot->first==key) {
+            ++stats.moving_cover_cache_hits;
+        } else {
+            ++stats.moving_cover_cache_misses;
+            slot.emplace(key,calculate());
+        }
+        return slot->second;
+    }
+
+    void bind(const Layout& layout) {
+        const size_t shared_size=layout.empty() ? 0 : layout.size()-1;
+        const auto end=layout.begin()+static_cast<ptrdiff_t>(shared_size);
+        if (prefix.size()==shared_size &&
+            equal(prefix.begin(),prefix.end(),layout.begin(),[](const Tile& a,const Tile& b) {
+                return a.geometry==b.geometry && a.z==b.z && a.height==b.height;
+            })) return;
+        prefix.assign(layout.begin(),end);
+        domains.clear();
+    }
+
+    void limit_empty_cache() {
+        if (slice_ids.size()<2048 && empty_yaws.size()<65536) return;
+        slice_ids.clear();
+        empty_yaws.clear();
+    }
+
+    optional<size_t> slice_id(Slice slice) {
+        const auto found=slice_ids.find(slice);
+        if (found!=slice_ids.end()) return found->second;
+        if (slice_ids.size()>=2048) return nullopt;
+        return slice_ids.emplace(move(slice),slice_ids.size()).first->second;
+    }
+};
+
+static bool tile_key_less(const SharedTileKey& a,const SharedTileKey& b);
+struct Match {
+    size_t moving, target;
+    cavity_filter::Window window{};
+    uint64_t cavity_cells=0;
+};
+struct PreparedYaw {
+    Poly rotated;
+    vector<SideFace> sides;
+    vector<Match> matches;
+    Vec2 translation_lo{}, translation_hi{};
+    optional<cavity_filter::Screen> screen;
+    optional<cavity_filter::FreeTranslations> cavity;
+    optional<cavity_filter::ConstraintTranslations> constraints;
+    optional<cavity_filter::CellMatchIndex> pair_index;
+    map<pair<double,double>,bool> checked_origins;
+};
+struct PlacementWorkspace {
+    vector<int> remaining;
+    vector<Surface> targets;
+    vector<WorldTypedContact> typed_targets;
+    vector<double> levels{0};
+    map<pair<double,double>,cavity_filter::ActiveProjections> projection_cache;
+    vector<optional<vector<cavity_filter::Window>>> solid_projections;
+    optional<array<size_t,3>> yaw_list_for;
+    vector<pair<double,double>> yaws;
+    optional<array<size_t,4>> prepared_for;
+    optional<PreparedYaw> prepared;
+    optional<size_t> visited_type;
+    set<SharedTileKey,decltype(&tile_key_less)> emitted{tile_key_less};
+};
+struct PlacementCursor {
+    // Last processed part, form, height, yaw and pair indices.
+    array<size_t,6> after{};
+    bool started=false, positioned=false, finished=false, at_type_start=false, single_type=false;
+    shared_ptr<PlacementWorkspace> workspace;
+    // Whole-circle analytic equations can be revisited when a producer batch
+    // yields.  Key includes z and form so a centre valid at one layer is not
+    // incorrectly suppressed at another.
+    // Key is the WORLD circle centre (x,y,z).  Form-local origins must not
+    // be used: a reflected circle form has a different local origin but the
+    // same physical centre.
+    set<tuple<int64_t,int64_t,int64_t>> analytic_circle_origins;
+};
+
+// Diagnostic-only counters for candidate generation.  These never gate a
+// placement, mutate a candidate, or participate in pruning.  They answer the
+// practical question: when a probe returns zero, did it fail because every
+// constructed pose collided, or because the generator never constructed the
+// needed contact/support pose in the first place?
+enum class PlacementRejectReason : size_t {
+    FitCall, FitPass,
+    FitHeight, FitSquareGroup, FitFloorOnly, FitBounds, FitCollision,
+    FitNoHorizontalContact, FitInsufficientSupport,
+    YawConsidered, YawKnownEmpty, YawTranslationNoFit, YawHorizontalSupportEmpty,
+    YawCavityEmpty, YawCacheEmpty, YawNoFeasibleOrigin,
+    AnchorMatch, MatchScreenReject,
+    PairConsidered, PairParallel, PairScreenReject, PairYawFilter,
+    PairFaceNormalsParallel, PairContactBandFail, PairSolveDomainEmpty,
+    PairOriginSolveFail, PairPrimarySideOverlapFail, PairSecondSideOverlapFail,
+    PoseAttempt, PoseOriginBounds, PoseCavityReject, PoseDuplicateOrigin,
+    PoseDuplicateGeometry, PoseFitReject, CandidateAccepted,
+    Count
+};
+static constexpr size_t placement_reject_reason_count=static_cast<size_t>(PlacementRejectReason::Count);
+static const char* placement_reject_reason_name(PlacementRejectReason reason) {
+    switch (reason) {
+        case PlacementRejectReason::FitCall: return "fit_calls";
+        case PlacementRejectReason::FitPass: return "fit_passed";
+        case PlacementRejectReason::FitHeight: return "fit_rejected_height";
+        case PlacementRejectReason::FitSquareGroup: return "fit_rejected_square_group";
+        case PlacementRejectReason::FitFloorOnly: return "fit_rejected_floor_only";
+        case PlacementRejectReason::FitBounds: return "fit_rejected_bounds";
+        case PlacementRejectReason::FitCollision: return "fit_rejected_collision";
+        case PlacementRejectReason::FitNoHorizontalContact: return "fit_rejected_no_horizontal_contact";
+        case PlacementRejectReason::FitInsufficientSupport: return "fit_rejected_insufficient_support";
+        case PlacementRejectReason::YawConsidered: return "yaws_considered";
+        case PlacementRejectReason::YawKnownEmpty: return "yaws_cached_empty";
+        case PlacementRejectReason::YawTranslationNoFit: return "yaws_translation_bounds_zero";
+        case PlacementRejectReason::YawHorizontalSupportEmpty: return "yaws_horizontal_support_windows_empty";
+        case PlacementRejectReason::YawCavityEmpty: return "yaws_cavity_domain_empty";
+        case PlacementRejectReason::YawCacheEmpty: return "yaws_prepared_cache_empty";
+        case PlacementRejectReason::YawNoFeasibleOrigin: return "yaws_no_feasible_origin";
+        case PlacementRejectReason::AnchorMatch: return "anchor_matches_built";
+        case PlacementRejectReason::MatchScreenReject: return "anchor_matches_screen_rejected";
+        case PlacementRejectReason::PairConsidered: return "contact_pairs_considered";
+        case PlacementRejectReason::PairParallel: return "contact_pairs_parallel";
+        case PlacementRejectReason::PairScreenReject: return "contact_pairs_screen_rejected";
+        case PlacementRejectReason::PairYawFilter: return "contact_pairs_yaw_filtered";
+        case PlacementRejectReason::PairFaceNormalsParallel: return "contact_pairs_face_normals_parallel";
+        case PlacementRejectReason::PairContactBandFail: return "contact_pairs_contact_band_failed";
+        case PlacementRejectReason::PairSolveDomainEmpty: return "contact_pairs_solve_domain_empty";
+        case PlacementRejectReason::PairOriginSolveFail: return "contact_pairs_origin_solve_failed";
+        case PlacementRejectReason::PairPrimarySideOverlapFail: return "contact_pairs_primary_overlap_failed";
+        case PlacementRejectReason::PairSecondSideOverlapFail: return "contact_pairs_second_overlap_failed";
+        case PlacementRejectReason::PoseAttempt: return "poses_attempted";
+        case PlacementRejectReason::PoseOriginBounds: return "poses_origin_outside_bbox";
+        case PlacementRejectReason::PoseCavityReject: return "poses_cavity_rejected";
+        case PlacementRejectReason::PoseDuplicateOrigin: return "poses_duplicate_origin";
+        case PlacementRejectReason::PoseDuplicateGeometry: return "poses_duplicate_geometry";
+        case PlacementRejectReason::PoseFitReject: return "poses_fit_rejected";
+        case PlacementRejectReason::CandidateAccepted: return "candidates_accepted";
+        case PlacementRejectReason::Count: break;
+    }
+    return "unknown";
+}
+struct PlacementDiagnostics {
+    array<uint64_t,placement_reject_reason_count> totals{};
+    vector<array<uint64_t,placement_reject_reason_count>> forms;
+    size_t current_form=0;
+    void ensure_forms(size_t count) {
+        if (forms.size()<count)
+            forms.resize(count,array<uint64_t,placement_reject_reason_count>{});
+    }
+    void set_form(size_t form) {
+        ensure_forms(form+1);
+        current_form=form;
+    }
+    void bump(PlacementRejectReason reason) {
+        const size_t index=static_cast<size_t>(reason);
+        ++totals[index];
+        ensure_forms(current_form+1);
+        ++forms[current_form][index];
+    }
+    void merge(const PlacementDiagnostics& other) {
+        for (size_t i=0;i<totals.size();++i) totals[i]+=other.totals[i];
+        ensure_forms(other.forms.size());
+        for (size_t f=0;f<other.forms.size();++f)
+            for (size_t i=0;i<totals.size();++i) forms[f][i]+=other.forms[f][i];
+    }
+};
+static Json placement_diagnostics_json(const PlacementDiagnostics& diagnostics,bool include_forms=true) {
+    Json totals(Json::Object{});
+    for (size_t i=0;i<placement_reject_reason_count;++i)
+        if (diagnostics.totals[i])
+            totals[placement_reject_reason_name(static_cast<PlacementRejectReason>(i))]=
+                static_cast<int64_t>(diagnostics.totals[i]);
+    Json out(Json::Object{});
+    out["totals"]=move(totals);
+    if (!include_forms) return out;
+    Json forms(Json::Array{});
+    for (size_t f=0;f<diagnostics.forms.size();++f) {
+        Json reasons(Json::Object{});
+        bool any=false;
+        for (size_t i=0;i<placement_reject_reason_count;++i)
+            if (diagnostics.forms[f][i]) {
+                reasons[placement_reject_reason_name(static_cast<PlacementRejectReason>(i))]=
+                    static_cast<int64_t>(diagnostics.forms[f][i]);
+                any=true;
+            }
+        if (!any) continue;
+        Json entry(Json::Object{});
+        entry["form_index"]=static_cast<int64_t>(f);
+        entry["reasons"]=move(reasons);
+        forms.push_back(move(entry));
+    }
+    out["by_form"]=move(forms);
+    return out;
+}
+static bool tile_key_less(const SharedTileKey& a,const SharedTileKey& b) {
+    return a!=b && a->values<b->values;
+}
+
+struct Key {
+    vector<SharedTileKey> tiles;
+    uint64_t hash=1469598103934665603ULL;
+    void prepare_hash() {
+        hash=1469598103934665603ULL;
+        for (const auto& tile : tiles) hash=(hash^tile->hash)*1099511628211ULL;
+        hash^=hash>>33;
+        hash*=0xff51afd7ed558ccdULL;
+        hash^=hash>>33;
+    }
+    bool operator<(const Key& other) const {
+        return lexicographical_compare(tiles.begin(),tiles.end(),other.tiles.begin(),other.tiles.end(),tile_key_less);
+    }
+    bool operator==(const Key& other) const {
+        return hash==other.hash && tiles.size()==other.tiles.size() &&
+               equal(tiles.begin(),tiles.end(),other.tiles.begin(),[](const auto& a,const auto& b) {
+                   return a==b || (a->hash==b->hash && a->values==b->values);
+               });
+    }
+};
+
+static TileKey tile_key(const Tile& tile,const Poly& shape) {
+    TileKey key{static_cast<int64_t>(tile.type),mm2um(tile.z),mm2um(tile.height)};
+    auto ring_key=[](const vector<Vec2>& ring) {
+        vector<pair<int64_t,int64_t>> ordered;
+        for (auto v : ring) ordered.emplace_back(mm2um(v.x),mm2um(v.y));
+        const auto smallest=*min_element(ordered.begin(),ordered.end());
+        vector<pair<int64_t,int64_t>> best;
+        for (int reversed=0;reversed<2;++reversed) {
+            for (auto start=ordered.begin();start!=ordered.end();++start) {
+                if (*start!=smallest) continue;
+                vector<pair<int64_t,int64_t>> candidate(start,ordered.end());
+                candidate.insert(candidate.end(),ordered.begin(),start);
+                if (best.empty() || candidate<best) best=move(candidate);
+            }
+            reverse(ordered.begin(),ordered.end());
+        }
+        return best;
+    };
+    for (auto [x,y] : ring_key(shape.outer)) { key.push_back(x); key.push_back(y); }
+    vector<vector<pair<int64_t,int64_t>>> holes;
+    for (const auto& hole : shape.holes) holes.push_back(ring_key(hole));
+    sort(holes.begin(),holes.end());
+    for (const auto& hole : holes) {
+        key.push_back(numeric_limits<int64_t>::min());
+        for (auto [x,y] : hole) { key.push_back(x); key.push_back(y); }
+    }
+    return key;
+}
+
+static Key layout_key(const Layout& laid, double width, double depth, bool symmetries, bool corner_guide) {
+    Key smallest;
+    for (int transpose = 0; transpose <= (symmetries && width == depth); ++transpose) {
+        for (int mask = 0; mask < (symmetries && !corner_guide ? 4 : 1); ++mask) {
+            Key candidate;
+            for (const auto& t : laid) {
+                if (!transpose && !mask && t.exact_key) {
+                    candidate.tiles.push_back(t.exact_key);
+                    continue;
+                }
+                Poly shape=t.poly();
+                auto reflect=[&](Vec2& p) {
+                    if (transpose) swap(p.x,p.y);
+                    if (mask & 1) p.x = width - p.x;
+                    if (mask & 2) p.y = depth - p.y;
+                };
+                for (auto& p : shape.outer) reflect(p);
+                for (auto& hole : shape.holes) for (auto& p : hole) reflect(p);
+                candidate.tiles.push_back(make_shared<const HashedTileKey>(tile_key(t,shape)));
+            }
+            sort(candidate.tiles.begin(),candidate.tiles.end(),tile_key_less);
+            if (smallest.tiles.empty() || candidate<smallest) smallest=move(candidate);
+        }
+    }
+    smallest.prepare_hash();
+    return smallest;
+}
+
+// Rotation-only canonical state hash used to stop the candidate forest from
+// inserting children that are merely rotated copies of one another.  Unlike
+// layout_key(), reflections are deliberately not applied: the box symmetry
+// requested here is 0/180 degrees for a rectangle and 0/90/180/270 for a
+// square.
+struct RotationCanonicalHash {
+    uint64_t first=0,second=0;
+    bool operator<(const RotationCanonicalHash& other) const {
+        return first!=other.first ? first<other.first : second<other.second;
+    }
+    bool operator==(const RotationCanonicalHash& other) const {
+        return first==other.first && second==other.second;
+    }
+};
+static RotationCanonicalHash canonical_rotation_layout_hash(const Layout& layout,
+                                                             double width,double depth) {
+    auto mix=[&](uint64_t& hash,uint64_t value) {
+        hash^=value+0x9e3779b97f4a7c15ULL+(hash<<6)+(hash>>2);
+        hash*=1099511628211ULL;
+        hash^=hash>>29;
+    };
+    auto transform_for_rotation=[&](const Poly& in,int quarter_turns) {
+        Poly out=in;
+        if (quarter_turns==0) return out;
+        const double cx=width*.5,cy=depth*.5;
+        auto turn=[&](Vec2& q) {
+            const double dx=q.x-cx,dy=q.y-cy;
+            if (quarter_turns==1) q={cx-dy,cy+dx};
+            else if (quarter_turns==2) q={cx-dx,cy-dy};
+            else q={cx+dy,cy-dx};
+        };
+        for (auto& q : out.outer) turn(q);
+        for (auto& hole : out.holes) for (auto& q : hole) turn(q);
+        return out;
+    };
+    const bool square=fabs(width-depth)<=geometric_epsilon;
+    const int rotation_count=square ? 4 : 2;
+    RotationCanonicalHash best{numeric_limits<uint64_t>::max(),
+                               numeric_limits<uint64_t>::max()};
+    for (int rotation=0;rotation<rotation_count;++rotation) {
+        const int quarter_turns=rotation==0 ? 0 : (square ? rotation : 2);
+        vector<TileKey> keys;
+        keys.reserve(layout.size());
+        for (const auto& tile : layout) {
+            Poly shape=transform_for_rotation(tile.poly(),quarter_turns);
+            keys.push_back(tile_key(tile,shape));
+        }
+        sort(keys.begin(),keys.end());
+        RotationCanonicalHash candidate{1469598103934665603ULL,
+                                        1099511628211ULL};
+        for (const auto& key : keys) {
+            mix(candidate.first,static_cast<uint64_t>(key.size()));
+            for (int64_t value : key)
+                mix(candidate.first,static_cast<uint64_t>(value));
+            mix(candidate.first,0xd6e8feb86659fd93ULL);
+            mix(candidate.second,static_cast<uint64_t>(key.size()));
+            for (int64_t value : key)
+                mix(candidate.second,static_cast<uint64_t>(value)^0xa5a5a5a5a5a5a5a5ULL);
+            mix(candidate.second,0x94d049bb133111ebULL);
+        }
+        if (candidate<best) best=candidate;
+    }
+    return best;
+}
+
+struct Model {
+    const Problem& input;
+    double width, depth, thickness, ratio, wall_ratio, support_ratio, contact_tol;
+    bool symmetry = true;
+    bool allow_endpoint_anchor, layered, strict_limit;
+    int min_contact_faces;
+    bool rank_wide_contacts, fitted_contact_bands, fitted_contact_fallback_only, fixed_support_fallback;
+    bool rectangular_cavity_filter;
+    bool local_rect_cover;
+    bool cavity_constraints;
+    size_t lazy_batch=0;
+    bool lazy_reuse_workspace=true;
+    bool geometric_packing=false, improve_after_solution=false;
+    bool batch_by_part=false;
+    bool nominal_three_contacts=false;
+    // Physical packing still requires collision/bounds/side-contact candidates,
+    // but this can relax the coplanar top-face support rule for research runs.
+    bool require_horizontal_support=true;
+    // Research fallback: if no normal two-side-contact pose exists, slide along
+    // one side contact and use collision/support interval endpoints (which are
+    // themselves critical-contact positions) as extra candidates.
+    bool single_side_contact_fallback=false;
+    size_t single_side_contact_fallback_min_depth=0;
+    // Add all top/bottom alignment heights as Z candidates, not only floor and
+    // prior top faces.  Relevant when side-held/suspended arrangements are
+    // allowed; support filtering still applies if enabled.
+    bool critical_z_alignments=false;
+    // Optional probe mode: generate candidates for one specific part type while
+    // treating the supplied seed layout as fixed obstacles.  This is a local
+    // constructive probe, not an infeasibility proof.
+    optional<size_t> probe_target_type;
+    bool probe_ignore_horizontal_support=false;
+    bool polynomial_collision=false;
+    double polynomial_tolerance=.005;
+    unsigned polynomial_degree=4;
+    struct PolynomialProfileCacheEntry {
+        shared_ptr<const Poly> owner;
+        shared_ptr<const polynomial_fit::Profile> profile;
+    };
+    mutable mutex polynomial_cache_lock;
+    mutable map<array<uint64_t,4>,shared_ptr<const polynomial_fit::Profile>> polynomial_pose_profiles;
+    mutable map<const Poly*,PolynomialProfileCacheEntry> polynomial_world_profiles;
+    mutable atomic<uint64_t> polynomial_profile_builds{0};
+    mutable atomic<uint64_t> polynomial_checks{0},polynomial_separated{0};
+    mutable atomic<uint64_t> polynomial_overlapping{0},polynomial_unresolved{0};
+    bool largest_remaining_cavity_prune=false;
+    bool largest_remaining_cavity_shape_prune=false;
+    bool largest_remaining_cavity_exact_prune=false;
+    double cavity_proof_ms=150.;
+    vector<double> part_volumes_mm3;
+    mutable atomic<uint64_t> cavity_probe_checks{0},cavity_probe_fits{0};
+    mutable atomic<uint64_t> cavity_probe_prunes{0},cavity_probe_volume_prunes{0};
+    mutable atomic<uint64_t> cavity_shape_checks{0},cavity_shape_prunes{0},cavity_shape_ns{0};
+    mutable atomic<uint64_t> cavity_exact_checks{0},cavity_exact_prunes{0},cavity_exact_unresolved{0};
+    mutable atomic<uint64_t> cavity_exact_angles{0},cavity_exact_ns{0};
+    mutable atomic<uint64_t> cavity_exact_projections{0},cavity_exact_core_exclusions{0},cavity_exact_timeouts{0};
+    mutable atomic<uint64_t> cavity_arrangements_started{0},cavity_arrangements_completed{0},cavity_event_equations{0};
+    bool cavity_metrics=false;
+    bool cavity_line_localization=false;
+    bool cavity_source_prescreen=false;
+    size_t cavity_proof_audit=0;
+    static constexpr size_t cavity_duplicate_stats_capacity=262144;
+
+    struct CavityDiagnosticsData {
+        uint64_t exact_calls=0,exact_excluded=0,exact_possible=0,exact_unresolved=0;
+        uint64_t exact_timeouts=0,exact_deadline_exceeded=0,exact_incomplete_cell_limit=0;
+        array<uint64_t,9> exact_duration_histogram{};
+        uint64_t audit_sampled=0,completed_2x=0,completed_10x=0;
+        uint64_t excluded_2x=0,excluded_10x=0,possible_2x=0,possible_10x=0;
+        uint64_t still_unresolved_2x=0,still_unresolved_10x=0;
+        uint64_t audit_skipped_nonpositive_budget=0;
+        double audit_worker_seconds=0,audit_worker_seconds_2x=0,audit_worker_seconds_10x=0;
+        uint64_t exact_query_total=0,exact_query_unique_approx=0;
+        uint64_t exact_query_duplicates_approx=0,duplicate_stats_observed_queries=0;
+        bool duplicate_stats_capped=false;
+        uint64_t cavity_pruned_states=0;
+        array<uint64_t,8> pruned_at_depth_histogram{};
+        array<uint64_t,8> pruned_remaining_part_count_histogram{};
+        uint64_t pruned_total_remaining_quantity=0;
+        double prior_size_sum=0;
+        uint64_t support_line_samples=0,support_lines_before=0,support_lines_after=0;
+        uint64_t support_localization_checks=0,support_localization_used=0,support_localization_fallback=0;
+        uint64_t source_prescreen_checks=0,source_prescreen_used=0,source_prescreen_fallback=0;
+        uint64_t source_solids_before=0,source_solids_after=0,source_solids_skipped=0;
+        uint64_t source_center_domain_available=0;
+        uint64_t source_center_domain_incomplete_cell_limit=0;
+        uint64_t source_center_domain_incomplete_budget=0;
+        uint64_t source_center_cells_total=0;
+        uint64_t source_center_cells_samples=0;
+        size_t source_center_cells_min=numeric_limits<size_t>::max();
+        size_t source_center_cells_max=0;
+        long double source_center_cells_sum=0;
+        uint64_t source_prescreen_before_free_space=0;
+        uint64_t source_prescreen_fallback_disabled=0;
+        uint64_t source_prescreen_fallback_no_center_domain=0;
+        uint64_t source_prescreen_fallback_budget_expired=0;
+        uint64_t source_prescreen_fallback_radius_invalid=0;
+        uint64_t source_prescreen_fallback_no_reduction=0;
+        uint64_t source_prescreen_fallback_all_solids_skipped=0;
+        uint64_t source_prescreen_fallback_exception_or_failure=0;
+        size_t support_lines_min=numeric_limits<size_t>::max(),support_lines_max=0;
+        long double support_lines_sum=0;
+        uint64_t yaw_projection_checks=0;
+        uint64_t active_solids_samples=0;
+        size_t active_solids_min=numeric_limits<size_t>::max(),active_solids_max=0;
+        long double active_solids_sum=0;
+        array<uint64_t,8> active_solids_histogram{};
+        double support_localization_ms=0;
+        double source_prescreen_ms=0;
+        double exact_zero_angle_ms=0,exact_free_space_ms=0,support_line_generation_ms=0;
+        double critical_events_ms=0,at_angle_verification_ms=0,core_exclusion_ms=0,z_projection_setup_ms=0;
+    };
+    mutable mutex cavity_diag_mutex;
+    mutable CavityDiagnosticsData cavity_diag;
+    mutable unordered_set<uint64_t> cavity_query_keys;
+    mutable atomic<size_t> cavity_audit_claimed{0};
+
+    static size_t count_histogram_bucket(size_t value) {
+        return value==0 ? 0 : value<=4 ? 1 : value<=9 ? 2 : value<=19 ? 3 :
+               value<=29 ? 4 : value<=39 ? 5 : value<=49 ? 6 : 7;
+    }
+    static size_t duration_histogram_bucket(double milliseconds) {
+        if (milliseconds<5) return 0;
+        if (milliseconds<20) return 1;
+        if (milliseconds<50) return 2;
+        if (milliseconds<100) return 3;
+        if (milliseconds<149) return 4;
+        if (milliseconds<200) return 5;
+        if (milliseconds<500) return 6;
+        if (milliseconds<1000) return 7;
+        return 8;
+    }
+    void record_exact_query_metric(size_t type,const Layout& prior) const {
+        if (!cavity_metrics) return;
+        uint64_t key=layout_key(prior,width,depth,symmetry,
+                                square.corner_guide || square.adjacent_wall_band).hash;
+        key^=static_cast<uint64_t>(type)+0x9e3779b97f4a7c15ULL+(key<<6)+(key>>2);
+        lock_guard lock(cavity_diag_mutex);
+        auto& data=cavity_diag;
+        ++data.exact_query_total;
+        if (cavity_query_keys.size()>=cavity_duplicate_stats_capacity) {
+            data.duplicate_stats_capped=true;
+            return;
+        }
+        ++data.duplicate_stats_observed_queries;
+        if (cavity_query_keys.insert(key).second) ++data.exact_query_unique_approx;
+        else ++data.exact_query_duplicates_approx;
+    }
+    void record_exact_outcome_metric(cavity_nofit::Result combined,const Layout& prior,double duration_ms,
+                                     bool deadline_hit,const cavity_nofit::Budget& budget) const {
+        if (!cavity_metrics) return;
+        lock_guard lock(cavity_diag_mutex);
+        auto& data=cavity_diag;
+        ++data.exact_calls;
+        if (combined==cavity_nofit::Result::excluded) ++data.exact_excluded;
+        else if (combined==cavity_nofit::Result::possible) ++data.exact_possible;
+        else ++data.exact_unresolved;
+        if (combined==cavity_nofit::Result::unresolved && deadline_hit) ++data.exact_timeouts;
+        if (deadline_hit) ++data.exact_deadline_exceeded;
+        if (combined==cavity_nofit::Result::unresolved && budget.exact_cell_limit_exceeded)
+            ++data.exact_incomplete_cell_limit;
+        ++data.exact_duration_histogram[duration_histogram_bucket(duration_ms)];
+
+        data.support_line_samples+=budget.support_line_samples;
+        data.support_lines_before+=budget.support_lines_before;
+        data.support_lines_after+=budget.support_lines_after;
+        data.support_localization_checks+=budget.support_localization_checks;
+        data.support_localization_used+=budget.line_localization_used;
+        data.support_localization_fallback+=budget.line_localization_fallback;
+        data.source_prescreen_checks+=budget.source_prescreen_calls;
+        data.source_prescreen_used+=budget.source_prescreen_used;
+        data.source_prescreen_fallback+=budget.source_prescreen_fallback;
+        data.source_solids_before+=budget.source_solids_before;
+        data.source_solids_after+=budget.source_solids_after;
+        data.source_solids_skipped+=budget.source_solids_skipped;
+        data.source_center_domain_available+=budget.source_center_domain_available;
+        data.source_center_domain_incomplete_cell_limit+=
+            budget.source_center_domain_incomplete_cell_limit;
+        data.source_center_domain_incomplete_budget+=
+            budget.source_center_domain_incomplete_budget;
+        data.source_center_cells_total+=budget.source_center_cells_total;
+        data.source_center_cells_samples+=budget.source_center_cells_samples;
+        data.source_center_cells_min=min(data.source_center_cells_min,
+                                          budget.source_center_cells_min);
+        data.source_center_cells_max=max(data.source_center_cells_max,
+                                          budget.source_center_cells_max);
+        data.source_center_cells_sum+=budget.source_center_cells_sum;
+        data.source_prescreen_before_free_space+=budget.source_prescreen_before_free_space;
+        data.source_prescreen_fallback_disabled+=budget.source_prescreen_fallback_disabled;
+        data.source_prescreen_fallback_no_center_domain+=
+            budget.source_prescreen_fallback_no_center_domain;
+        data.source_prescreen_fallback_budget_expired+=
+            budget.source_prescreen_fallback_budget_expired;
+        data.source_prescreen_fallback_radius_invalid+=
+            budget.source_prescreen_fallback_radius_invalid;
+        data.source_prescreen_fallback_no_reduction+=
+            budget.source_prescreen_fallback_no_reduction;
+        data.source_prescreen_fallback_all_solids_skipped+=
+            budget.source_prescreen_fallback_all_solids_skipped;
+        data.source_prescreen_fallback_exception_or_failure+=
+            budget.source_prescreen_fallback_exception_or_failure;
+        data.source_prescreen_ms+=budget.source_prescreen_ms;
+        data.support_lines_min=min(data.support_lines_min,budget.support_lines_min);
+        data.support_lines_max=max(data.support_lines_max,budget.support_lines_max);
+        data.support_lines_sum+=budget.support_lines_sum;
+        data.support_localization_ms+=budget.support_localization_ms;
+        data.yaw_projection_checks+=budget.yaw_projection_checks;
+        data.active_solids_samples+=budget.active_solids_samples;
+        data.active_solids_min=min(data.active_solids_min,budget.active_solids_min);
+        data.active_solids_max=max(data.active_solids_max,budget.active_solids_max);
+        data.active_solids_sum+=budget.active_solids_sum;
+        for (size_t i=0;i<data.active_solids_histogram.size();++i)
+            data.active_solids_histogram[i]+=budget.active_solids_histogram[i];
+        data.exact_zero_angle_ms+=budget.exact_zero_angle_ms;
+        data.exact_free_space_ms+=budget.exact_free_space_ms;
+        data.support_line_generation_ms+=budget.support_line_generation_ms;
+        data.critical_events_ms+=budget.critical_events_ms;
+        data.at_angle_verification_ms+=budget.at_angle_verification_ms;
+        data.core_exclusion_ms+=budget.core_exclusion_ms;
+        data.z_projection_setup_ms+=budget.z_projection_setup_ms;
+
+        if (combined==cavity_nofit::Result::excluded) {
+            ++data.cavity_pruned_states;
+            ++data.pruned_at_depth_histogram[count_histogram_bucket(prior.size())];
+            const size_t remaining=quantity>=prior.size() ? quantity-prior.size() : 0;
+            ++data.pruned_remaining_part_count_histogram[count_histogram_bucket(remaining)];
+            data.pruned_total_remaining_quantity+=remaining;
+            data.prior_size_sum+=static_cast<double>(prior.size());
+        }
+    }
+    void record_audit_metric(cavity_nofit::Result two_x,cavity_nofit::Result ten_x,double two_x_seconds,
+                             double ten_x_seconds) const {
+        lock_guard lock(cavity_diag_mutex);
+        auto& data=cavity_diag;
+        ++data.audit_sampled;
+        if (two_x!=cavity_nofit::Result::unresolved) ++data.completed_2x;
+        if (ten_x!=cavity_nofit::Result::unresolved) ++data.completed_10x;
+        if (two_x==cavity_nofit::Result::excluded) ++data.excluded_2x;
+        else if (two_x==cavity_nofit::Result::possible) ++data.possible_2x;
+        else ++data.still_unresolved_2x;
+        if (ten_x==cavity_nofit::Result::excluded) ++data.excluded_10x;
+        else if (ten_x==cavity_nofit::Result::possible) ++data.possible_10x;
+        else ++data.still_unresolved_10x;
+        data.audit_worker_seconds_2x+=two_x_seconds;
+        data.audit_worker_seconds_10x+=ten_x_seconds;
+        data.audit_worker_seconds+=two_x_seconds+ten_x_seconds;
+    }
+    bool uses_cursor() const { return lazy_batch || batch_by_part; }
+    vector<size_t> lazy_type_order,part_priority;
+    size_t max_anchor_faces;
+    // Optional feature-driven candidate generation.  Exact collision and
+    // support still use Poly only.
+    bool use_contour_features=false;
+    double contour_anchor_min_length_mm=2.0;
+    // A tiny arc is usually a chamfer/fillet detail.  It must not become a
+    // candidate-generation circle/tangent anchor; exact raw geometry still
+    // contains it for collision.
+    double contour_arc_candidate_min_length_mm=5.0;
+    double contour_arc_candidate_min_radius_mm=1.0;
+    size_t contour_arc_tangent_samples=8;
+    size_t contour_circle_tangent_samples=8;
+    bool contour_circle_contacts=true;
+    mutable atomic<uint64_t> contour_anchor_face_builds{0},contour_anchor_faces_emitted{0};
+    mutable atomic<uint64_t> contour_anchor_cache_hits{0};
+    mutable atomic<uint64_t> contour_yaw_candidates{0};
+    mutable atomic<uint64_t> contour_circle_contact_checks{0},contour_circle_origins_emitted{0};
+    mutable atomic<uint64_t> contour_circle_analytic_passes{0},contour_circle_line_targets_total{0};
+    mutable atomic<uint64_t> contour_circle_unique_line_groups_total{0};
+    mutable atomic<uint64_t> contour_circle_origin_duplicates{0};
+    mutable atomic<uint64_t> contour_typed_anchor_builds{0},contour_typed_anchors_emitted{0};
+    mutable atomic<uint64_t> contour_typed_matches_considered{0},contour_typed_pairs_considered{0};
+    mutable atomic<uint64_t> contour_typed_origins_emitted{0},contour_typed_line_arc{0};
+    mutable atomic<uint64_t> contour_typed_arc_line{0},contour_typed_arc_arc{0};
+    mutable atomic<uint64_t> contour_typed_circle_line{0},contour_typed_circle_arc{0};
+    mutable atomic<uint64_t> contour_typed_circle_circle{0};
+    mutable atomic<uint64_t> contour_typed_pairs_spatially_rejected{0};
+    mutable atomic<uint64_t> contour_typed_matches_cavity_rejected{0};
+    mutable atomic<uint64_t> contour_typed_matches_attempted{0};
+    mutable atomic<uint64_t> contour_placements_calls{0};
+    mutable atomic<uint64_t> contour_yaw_lists_built{0};
+    mutable atomic<uint64_t> contour_yaw_entries_total{0},contour_yaw_entries_max{0};
+    mutable atomic<uint64_t> contour_typed_blocks{0};
+    mutable atomic<uint64_t> contour_typed_constraints_total{0},contour_typed_constraints_max{0};
+    mutable atomic<uint64_t> contour_typed_pair_checks_total{0},contour_typed_pair_checks_max{0};
+    mutable atomic<uint64_t> contour_typed_yaws_with_constraints{0};
+    mutable atomic<uint64_t> contour_yaw_normal_pairs_raw{0};
+    mutable atomic<uint64_t> contour_yaw_quantized_unique_total{0};
+    mutable atomic<uint64_t> contour_yaw_moving_normals_total{0};
+    mutable atomic<uint64_t> contour_yaw_target_normals_total{0};
+    mutable atomic<uint64_t> contour_yaw_normal_count_max{0};
+    mutable atomic<uint64_t> contour_typed_arc_arc_normal_rejected{0};
+    mutable atomic<uint64_t> contour_typed_match_arc_line{0},contour_typed_match_line_arc{0};
+    mutable atomic<uint64_t> contour_typed_match_arc_arc{0},contour_typed_match_circle_line{0};
+    mutable atomic<uint64_t> contour_typed_match_circle_arc{0},contour_typed_match_circle_circle{0};
+    mutable atomic<uint64_t> contour_typed_blocks_skipped_no_typed{0};
+    mutable atomic<uint64_t> contour_typed_contact_relations_examined{0};
+    mutable atomic<uint64_t> contour_typed_origin_bounds_rejected{0};
+    mutable atomic<uint64_t> contour_yaw_moving_directions_unique_total{0};
+    mutable atomic<uint64_t> contour_yaw_target_directions_unique_total{0};
+    mutable atomic<uint64_t> contour_target_anchors_buried_filtered{0};
+    mutable atomic<uint64_t> contour_typed_targets_buried_filtered{0};
+    mutable mutex contour_anchor_cache_mutex;
+    mutable unordered_map<const Form*,vector<SideFace>> contour_anchor_cache;
+    mutable mutex contour_contact_cache_mutex;
+    mutable unordered_map<const Form*,shared_ptr<const FeatureContactSet>> contour_contact_cache;
+    vector<vector<Form>> shapes;
+    vector<bool> at_floor_only;
+    vector<bool> general_outline;
+    SquareGroup square;
+    vector<Surface> walls;
+    size_t quantity = 0;
+
+    explicit Model(const Problem& p,bool reuse_local_cover=false,bool query_cavity_constraints=false)
+        : input(p), width(p.boxL), depth(p.boxW),
+          thickness(p.parts.empty() ? 0 : p.parts.front().versions.front().shape.height),
+          ratio(p.cfg.extra.at("min_face_overlap_ratio").n(.5)),
+          wall_ratio(p.cfg.extra.at("min_wall_overlap_ratio").n(ratio)),
+          support_ratio(p.cfg.extra.at("min_support_overlap_ratio").n(.1)),
+          contact_tol(p.cfg.extra.at("contact_tol_mm").n(0)),
+          allow_endpoint_anchor(p.cfg.extra.at("allow_endpoint_anchor").b(false)),
+          layered(p.cfg.extra.at("allow_layers").b(false)),
+          strict_limit(p.cfg.extra.at("strict_lid_limit").b(false)),
+          min_contact_faces(p.cfg.extra.at("min_contact_faces").n(3)==2 ? 2 : 3),
+          rank_wide_contacts(p.cfg.extra.at("rank_wide_side_contacts").b(min_contact_faces==2)),
+          fitted_contact_bands(p.cfg.extra.at("fitted_contact_bands").b(false)),
+          fitted_contact_fallback_only(p.cfg.extra.at("fitted_contact_fallback_only").b(false)),
+          fixed_support_fallback(p.cfg.extra.at("fixed_support_fallback").b(false)),
+          rectangular_cavity_filter(p.cfg.extra.at("rectangular_cavity_filter").b(false)),
+          local_rect_cover(reuse_local_cover),
+          cavity_constraints(query_cavity_constraints),
+          max_anchor_faces(0) {
+        double requested=p.cfg.extra.at("min_contact_faces").n(3);
+        if (requested!=min_contact_faces)
+            throw runtime_error("INVALID: min_contact_faces must be 2 or 3");
+        if (!(contact_tol>=0) || !isfinite(contact_tol))
+            throw runtime_error("INVALID: finite nonnegative contact_tol_mm required");
+        if (!(ratio > 0 && ratio <= 1) || !(wall_ratio > 0 && wall_ratio <= 1))
+            throw runtime_error("INVALID: face overlap ratios must be in (0,1]");
+        if (!(support_ratio > 0 && support_ratio <= 1))
+            throw runtime_error("INVALID: min_support_overlap_ratio must be in (0,1]");
+        double face_limit=p.cfg.extra.at("max_anchor_faces_per_part").n(0);
+        if (!(face_limit>=0 && face_limit<=100000 && floor(face_limit)==face_limit))
+            throw runtime_error("INVALID: max_anchor_faces_per_part must be a nonnegative integer");
+        max_anchor_faces=static_cast<size_t>(face_limit);
+        use_contour_features=p.cfg.extra.at("use_contour_features").b(false);
+        contour_anchor_min_length_mm=p.cfg.extra.at("contour_anchor_min_length_mm").n(2.0);
+        contour_arc_candidate_min_length_mm=
+            p.cfg.extra.at("contour_arc_candidate_min_length_mm").n(5.0);
+        contour_arc_candidate_min_radius_mm=
+            p.cfg.extra.at("contour_arc_candidate_min_radius_mm").n(1.0);
+        contour_arc_tangent_samples=static_cast<size_t>(max(1.0,
+            floor(p.cfg.extra.at("contour_arc_tangent_samples").n(8.0))));
+        contour_circle_tangent_samples=static_cast<size_t>(max(1.0,
+            floor(p.cfg.extra.at("contour_circle_tangent_samples").n(8.0))));
+        contour_circle_contacts=p.cfg.extra.at("contour_circle_contacts").b(true);
+        if(!(contour_anchor_min_length_mm>=0)||!isfinite(contour_anchor_min_length_mm))
+            throw runtime_error("INVALID: contour_anchor_min_length_mm must be finite and nonnegative");
+        if(!(contour_arc_candidate_min_length_mm>=0)||!isfinite(contour_arc_candidate_min_length_mm))
+            throw runtime_error("INVALID: contour_arc_candidate_min_length_mm must be finite and nonnegative");
+        if(!(contour_arc_candidate_min_radius_mm>=0)||!isfinite(contour_arc_candidate_min_radius_mm))
+            throw runtime_error("INVALID: contour_arc_candidate_min_radius_mm must be finite and nonnegative");
+        if (fitted_contact_bands && (min_contact_faces!=3 || !layered || contact_tol<=0))
+            throw runtime_error("INVALID: fitted contact bands require layered three-face search and positive contact tolerance");
+        if (p.parts.empty() || (!layered && (thickness>p.boxH || !height_ok(thickness))))
+            throw runtime_error("UNSUPPORTED: single-layer face-tiling requires the parts to fit beneath the rim");
+
+        square.side=p.cfg.extra.at("square_group_side_mm").n(0);
+        square.corner_guide=p.cfg.extra.at("square_group_corner_guide").b(false);
+        if (square.corner_guide && square.side<=0)
+            throw runtime_error("INVALID: square_group_corner_guide needs square_group_side_mm");
+        if (!(square.side>=0 && square.side<=min(width,depth)))
+            throw runtime_error("INVALID: square_group_side_mm outside the box");
+        square.wall_band=p.cfg.extra.at("square_group_wall_band").b(false);
+        if (square.wall_band) {
+            if (square.corner_guide || square.side<=0)
+                throw runtime_error("INVALID: wall band needs a square group without corner guides");
+            auto midpoint = [&](double slack) {
+                double low=max(0.0,slack-contact_tol), high=min(slack,contact_tol);
+                if (low>high) {
+                    square.adjacent_wall_band=true;
+                    return high*.5; // Representative of the near-wall contact interval.
+                }
+                return (low+high)*.5;
+            };
+            square.origin={midpoint(width-square.side),midpoint(depth-square.side)};
+        }
+        double group_area=0;
+        size_t group_count=0;
+        vector<double> group_edge_lengths;
+        const double min_down_area=p.cfg.extra.at("min_down_face_area_mm2").n(0);
+        if (fitted_contact_bands && square.side>0)
+            throw runtime_error("UNSUPPORTED: fitted contact bands do not support square-group guides");
+        const double batch=p.cfg.extra.at("lazy_candidate_batch").n(0);
+        if (batch<0 || batch>32 || floor(batch)!=batch)
+            throw runtime_error("INVALID: lazy_candidate_batch must be an integer from 0 to 32");
+        lazy_batch=static_cast<size_t>(batch);
+        lazy_reuse_workspace=p.cfg.extra.at("lazy_reuse_workspace").b(true);
+        geometric_packing=p.cfg.extra.at("geometric_packing").b(false);
+        nominal_three_contacts=p.cfg.extra.at("nominal_three_contacts").b(false);
+        require_horizontal_support=p.cfg.extra.at("require_horizontal_support").b(true);
+        single_side_contact_fallback=p.cfg.extra.at("single_side_contact_fallback").b(false);
+        single_side_contact_fallback_min_depth=static_cast<size_t>(max(0.0,
+            floor(p.cfg.extra.at("single_side_contact_fallback_min_depth").n(0))));
+        critical_z_alignments=p.cfg.extra.at("critical_z_alignments").b(false);
+        const bool auto_polynomial_collision=geometric_packing && nominal_three_contacts &&
+            p.cfg.extra.at("batch_by_part").b(false);
+        polynomial_collision=p.cfg.extra.at("polynomial_collision").b(auto_polynomial_collision);
+        polynomial_tolerance=p.cfg.extra.at("polynomial_tolerance_mm").n(.005);
+        polynomial_degree=static_cast<unsigned>(p.cfg.extra.at("polynomial_max_degree").n(4));
+        if (polynomial_collision && (!(polynomial_tolerance>polynomial_fit::boundary_guard) ||
+                                     !isfinite(polynomial_tolerance) || polynomial_degree<1 || polynomial_degree>5))
+            throw runtime_error("INVALID: polynomial collision requires tolerance > guard and degree 1..5");
+        largest_remaining_cavity_prune=p.cfg.extra.at("largest_remaining_cavity_prune").b(false);
+        improve_after_solution=p.cfg.extra.at("improve_after_solution").b(false);
+        batch_by_part=p.cfg.extra.at("batch_by_part").b(false);
+        if (lazy_batch && (min_contact_faces!=3 || allow_endpoint_anchor || square.side>0 ||
+                            !p.cfg.extra.at("first_solution_only").b(false)))
+            throw runtime_error("UNSUPPORTED: lazy search requires three-face first-solution search");
+        if (lazy_batch && (fitted_contact_fallback_only || fixed_support_fallback))
+            throw runtime_error("INVALID: lazy search uses direct contact generation and part priority");
+        if (geometric_packing && (!layered || square.side>0 || lazy_batch ||
+                                  fitted_contact_fallback_only || fixed_support_fallback || min_contact_faces!=3))
+            throw runtime_error("INVALID: geometric packing requires layered batch search with direct contacts");
+        if (nominal_three_contacts && (!geometric_packing || allow_endpoint_anchor))
+            throw runtime_error("INVALID: nominal_three_contacts requires geometric packing without endpoint anchors");
+        if (local_rect_cover && !(nominal_three_contacts && rectangular_cavity_filter))
+            throw runtime_error("INVALID: --local-rect-cover requires nominal three-face cavity screening");
+        if (cavity_constraints && !(nominal_three_contacts && rectangular_cavity_filter))
+            throw runtime_error("INVALID: --cavity-constraints requires nominal three-face cavity screening");
+        if (improve_after_solution && !p.cfg.extra.at("first_solution_only").b(false))
+            throw runtime_error("INVALID: improvement search requires the depth-first scheduler");
+        if (batch_by_part && (!geometric_packing || !p.cfg.extra.at("first_solution_only").b(false)))
+            throw runtime_error("INVALID: batch_by_part requires geometric depth-first search");
+        if (!(min_down_area>=0)) throw runtime_error("INVALID: minimum down face area must be nonnegative");
+        for (const auto& part : p.parts) {
+            if (part.versions.size()!=1 || part.adjustable.present)
+                throw runtime_error("UNSUPPORTED: face-tiling requires one fixed shape per type");
+            const auto& shape = part.versions[0].shape;
+            const Poly& poly = shape.base_poly;
+            // A truncated list of tied anchors need not preserve the layout's symmetry.
+            if (max_anchor_faces && build_side_faces(poly).size()>max_anchor_faces) symmetry=false;
+            bool grouped=part.original_part.at("in_square_group").b(false);
+            square.members.push_back(grouped);
+            if (grouped) {
+                if (square.side<=0 || shape.kind!=ShapeDef::Kind::PolygonExtrusion ||
+                    (square.height>0 && abs(square.height-shape.height)>geometric_epsilon))
+                    throw runtime_error("INVALID: a square group needs a side length and equal-height extrusions");
+                square.height=shape.height;
+                group_area+=part.quantity*poly_area_abs(poly);
+                group_count+=part.quantity;
+                for (const auto& edge : build_side_faces(poly))
+                    group_edge_lengths.push_back(len2(edge.b-edge.a));
+            }
+            if (!layered && abs(shape.height-thickness)>geometric_epsilon)
+                throw runtime_error("UNSUPPORTED: single-layer face-tiling needs equal heights");
+            bool complex=!poly.holes.empty();
+            for (size_t i=0; i<poly.outer.size(); ++i) {
+                Vec2 a=poly.outer[i], b=poly.outer[(i+1)%poly.outer.size()], c=poly.outer[(i+2)%poly.outer.size()];
+                complex|=cross2(b-a,c-b) < -geometric_epsilon;
+            }
+            general_outline.push_back(complex);
+            shapes.emplace_back();
+            auto& options=shapes.back();
+            if (layered && shape.kind==ShapeDef::Kind::Box) {
+                if (part.original_part.at("down_faces").s("all")!="all")
+                    throw runtime_error("UNSUPPORTED: layered face-tiling requires unrestricted box down faces");
+                Vec3 size=shape.base_box_size;
+                array<double,3> dims{size.x,size.y,size.z};
+                sort(dims.begin(),dims.end());
+                do {
+                    double x=dims[0],y=dims[1],h=dims[2];
+                    if (x<=y && x*y>min_down_area && height_ok(h))
+                        options.push_back({{{{0,0},{x,0},{x,y},{0,y}},{}},h});
+                } while (next_permutation(dims.begin(),dims.end()));
+            } else {
+                bool can_flip=part.original_part.at("allow_flip").b(p.cfg.extra.at("allow_flip").b(true));
+                if (!can_flip) symmetry=false; // A mirror can change handedness.
+                const bool rotational_circle=use_contour_features &&
+                    shape.contour_features.present &&
+                    shape.contour_features.outer.size()==1 &&
+                    shape.contour_features.outer.front().kind==ContourFeature::Kind::Circle &&
+                    shape.contour_features.holes.empty() && poly.holes.empty();
+                if (poly_area_abs(poly)>min_down_area && height_ok(shape.height)) {
+                    options.push_back({poly,shape.height});
+                    if (use_contour_features && shape.contour_features.present)
+                        options.back().contour_features=
+                            make_shared<const ContourFeatureSet>(shape.contour_features);
+                    if (can_flip && !rotational_circle) {
+                        Poly flipped=poly;
+                        auto reflect=[](auto& ring) {
+                            for (auto& q : ring) q.x=-q.x;
+                            reverse(ring.begin(),ring.end());
+                        };
+                        reflect(flipped.outer);
+                        for (auto& hole : flipped.holes) reflect(hole);
+                        options.push_back({move(flipped),shape.height});
+                        if (use_contour_features && shape.contour_features.present)
+                            options.back().contour_features=
+                                make_shared<const ContourFeatureSet>(
+                                    mirrored_contour_features(shape.contour_features));
+                    }
+                }
+            }
+            if (fitted_contact_bands)
+                for (auto& form : options) form.fitted=anchor_faces(form.poly,true);
+            if (local_rect_cover)
+                for (auto& form : options) form.local_cover=cavity_filter::local_rectangles(form.poly,shape.kind==ShapeDef::Kind::Box);
+            at_floor_only.push_back(!layered || part.original_part.at("floor_only").b(false));
+            quantity += part.quantity;
+        }
+        part_volumes_mm3.resize(input.parts.size());
+        for (size_t type=0;type<shapes.size();++type)
+            if (!shapes[type].empty())
+                part_volumes_mm3[type]=poly_area_abs(shapes[type].front().poly)*shapes[type].front().height;
+        if (lazy_batch || geometric_packing) {
+            vector<double> volume;
+            for (size_t i=0;i<p.parts.size();++i) {
+                lazy_type_order.push_back(i);
+                const auto& shape=p.parts[i].versions.front().shape;
+                volume.push_back(poly_area_abs(shape.base_poly)*shape.height);
+            }
+            map<string,size_t> preference;
+            for (const auto& id : p.cfg.extra.at(geometric_packing ? "priority_types" : "lazy_priority_types").a())
+                preference.try_emplace(id.s(),preference.size());
+            auto rank=[&](size_t i) {
+                auto found=preference.find(p.parts[i].id);
+                return found==preference.end() ? preference.size() : found->second;
+            };
+            stable_sort(lazy_type_order.begin(),lazy_type_order.end(),[&](size_t a,size_t b) {
+                return tuple{rank(a),-volume[a],shapes[a].size()} <
+                       tuple{rank(b),-volume[b],shapes[b].size()};
+            });
+            part_priority.resize(p.parts.size());
+            for (size_t i=0;i<lazy_type_order.size();++i) part_priority[lazy_type_order[i]]=i;
+        }
+        if (square.side>0 && abs(group_area-square.side*square.side)>geometric_epsilon)
+            throw runtime_error("INVALID: square group parts must have the area of the target square");
+        if (square.side>0) {
+            for (size_t type=0; type<shapes.size(); ++type) {
+                if (square.members[type]) continue;
+                erase_if(shapes[type],[&](const Form& f) {
+                    return avoids_square_layer(type,f.poly,f.height) && !height_ok(f.height+square.height);
+                });
+            }
+        }
+        if (min_contact_faces==2 && (square.corner_guide || square.wall_band))
+            square.allowed_edge_sums=edge_sums(move(group_edge_lengths),group_count,square.side);
+        walls = {
+            {{{1,0},{0,0},{0,depth},0},0,p.boxH,true},
+            {{{-1,0},{width,depth},{width,0},-width},0,p.boxH,true},
+            {{{0,1},{width,0},{0,0},0},0,p.boxH,true},
+            {{{0,-1},{0,depth},{width,depth},-depth},0,p.boxH,true}
+        };
+    }
+
+    shared_ptr<const polynomial_fit::Profile> build_polynomial_profile(const Poly& poly) const {
+        auto profile=make_shared<polynomial_fit::Profile>(
+            polynomial_fit::build(poly,polynomial_tolerance,polynomial_degree));
+        polynomial_fit::prepare_derivative_bounds(*profile);
+        polynomial_profile_builds.fetch_add(1,memory_order_relaxed);
+        return profile;
+    }
+
+    // Returns a profile and the translation from the profile's local frame to
+    // world coordinates. Pose-keyed moving profiles share fitting work across
+    // every origin with the same form/yaw; checkpoint tiles fall back to a
+    // geometry-keyed world profile.
+    optional<pair<shared_ptr<const polynomial_fit::Profile>,Vec2>> polynomial_profile_for(const Tile& tile) const {
+        if (tile.has_profile_pose && tile.type<shapes.size() && tile.profile_form_index<shapes[tile.type].size()) {
+            const array<uint64_t,4> key{
+                static_cast<uint64_t>(tile.type),static_cast<uint64_t>(tile.profile_form_index),
+                bit_cast<uint64_t>(tile.profile_c),bit_cast<uint64_t>(tile.profile_s)};
+            {
+                lock_guard lock(polynomial_cache_lock);
+                if (auto found=polynomial_pose_profiles.find(key);found!=polynomial_pose_profiles.end())
+                    return pair{found->second,tile.profile_origin};
+            }
+            const Poly rotated=rotate(shapes[tile.type][tile.profile_form_index].poly,
+                                      tile.profile_c,tile.profile_s);
+            auto profile=build_polynomial_profile(rotated);
+            {
+                lock_guard lock(polynomial_cache_lock);
+                if (polynomial_pose_profiles.size()>=2048) polynomial_pose_profiles.erase(polynomial_pose_profiles.begin());
+                auto [found,fresh]=polynomial_pose_profiles.emplace(key,profile);
+                if (!fresh) profile=found->second;
+            }
+            return pair{move(profile),tile.profile_origin};
+        }
+
+        {
+            lock_guard lock(polynomial_cache_lock);
+            if (auto found=polynomial_world_profiles.find(tile.geometry.get());found!=polynomial_world_profiles.end())
+                return pair{found->second.profile,Vec2{0,0}};
+        }
+        auto profile=build_polynomial_profile(tile.poly());
+        {
+            lock_guard lock(polynomial_cache_lock);
+            if (polynomial_world_profiles.size()>=2048) polynomial_world_profiles.erase(polynomial_world_profiles.begin());
+            auto [found,fresh]=polynomial_world_profiles.emplace(
+                tile.geometry.get(),PolynomialProfileCacheEntry{tile.geometry,profile});
+            if (!fresh) profile=found->second.profile;
+        }
+        return pair{move(profile),Vec2{0,0}};
+    }
+
+    optional<bool> polynomial_collision_check(const Tile& moving,const Tile& fixed) const {
+        try {
+            auto a=polynomial_profile_for(moving);
+            auto b=polynomial_profile_for(fixed);
+            if (a && b) {
+                const auto verdict=polynomial_fit::overlap(*a->first,*b->first,a->second-b->second);
+                polynomial_checks.fetch_add(1,memory_order_relaxed);
+                if (verdict==polynomial_fit::pair_overlapping) {
+                    polynomial_overlapping.fetch_add(1,memory_order_relaxed);
+                    return true;
+                }
+                if (verdict==polynomial_fit::pair_separated) {
+                    polynomial_separated.fetch_add(1,memory_order_relaxed);
+                    return false;
+                }
+                polynomial_unresolved.fetch_add(1,memory_order_relaxed);
+            }
+        } catch (...) {
+            // A fit that cannot satisfy the configured tolerance is not a
+            // correctness problem: exact geometry remains authoritative.
+        }
+        return nullopt;
+    }
+
+    Json polynomial_collision_stats() const {
+        return Json::Object{{"enabled",polynomial_collision},
+            {"tolerance_mm",polynomial_tolerance},{"maximum_degree",static_cast<int64_t>(polynomial_degree)},
+            {"profile_builds",static_cast<int64_t>(polynomial_profile_builds.load(memory_order_relaxed))},
+            {"checks",static_cast<int64_t>(polynomial_checks.load(memory_order_relaxed))},
+            {"separated",static_cast<int64_t>(polynomial_separated.load(memory_order_relaxed))},
+            {"overlapping",static_cast<int64_t>(polynomial_overlapping.load(memory_order_relaxed))},
+            {"unresolved",static_cast<int64_t>(polynomial_unresolved.load(memory_order_relaxed))}};
+    }
+
+    size_t largest_remaining_type(const Layout& layout) const {
+        vector<int> remaining(input.parts.size());
+        for (size_t type=0;type<remaining.size();++type) remaining[type]=input.parts[type].quantity;
+        for (const auto& tile : layout) if (tile.type<remaining.size()) --remaining[tile.type];
+        size_t best=input.parts.size();
+        double best_volume=-1;
+        for (size_t type=0;type<remaining.size();++type) {
+            if (remaining[type]<=0) continue;
+            const double volume=type<part_volumes_mm3.size() ? part_volumes_mm3[type] : 0;
+            if (volume>best_volume) {best_volume=volume;best=type;}
+        }
+        return best;
+    }
+
+    void enable_cavity_dimension_prune() {
+        largest_remaining_cavity_prune=true;
+        largest_remaining_cavity_shape_prune=true;
+        for (auto& forms : shapes) for (auto& form : forms)
+            form.cavity_dimensions=cavity_shape::dimensions(form.poly);
+    }
+
+    void enable_cavity_exact_prune() {
+        enable_cavity_dimension_prune();
+        largest_remaining_cavity_exact_prune=true;
+        for (auto& forms : shapes) for (auto& form : forms) {
+            form.nofit_pieces=cavity_nofit::decompose(form.poly);
+            if (form.nofit_pieces)
+                form.nofit_inner_radius=cavity_nofit::inscribed_radius(*form.nofit_pieces);
+        }
+    }
+
+    // Exact monotone cavity-volume filter. The free space is over-approximated
+    // by subtracting inner rectangle covers of the active parts, then split at
+    // all obstacle and slab coordinates. This produces exact rectangular cells
+    // for that conservative free-space model. Components are connected across
+    // adjacent z slabs when their free cells overlap with positive area.
+    // If every such cavity is smaller in volume than the remaining part, no
+    // later placement can help.
+    bool has_geometric_cavity_room(size_t type,const Layout& prior,
+            chrono::steady_clock::time_point search_deadline=chrono::steady_clock::time_point::max(),
+            const atomic<bool>* stop=nullptr,const atomic<bool>* checkpoint_requested=nullptr,
+            cavity_nofit::Backend* backend=nullptr,WorkerProfile* profile=nullptr) const {
+        if (type>=shapes.size() || shapes[type].empty()) return true;
+        cavity_probe_checks.fetch_add(1,memory_order_relaxed);
+        double part_volume=numeric_limits<double>::infinity();
+        for (const auto& form : shapes[type]) {
+            if (form.height>input.zmax+geometric_epsilon) continue;
+            part_volume=min(part_volume,poly_area_abs(form.poly)*form.height);
+        }
+        if (!isfinite(part_volume) || part_volume<=0) return true;
+
+        struct Component {
+            vector<cavity_filter::Window> cells;
+            cavity_filter::Window bbox{};
+            long double area=0;
+        };
+        auto overlap=[](cavity_filter::Window a,cavity_filter::Window b) {
+            return min(a.hi.x,b.hi.x)>max(a.lo.x,b.lo.x) && min(a.hi.y,b.hi.y)>max(a.lo.y,b.lo.y);
+        };
+        auto bbox_of=[](const vector<cavity_filter::Window>& cells) {
+            cavity_filter::Window box=cells.front();
+            for (const auto& cell : cells) {
+                box.lo={min(box.lo.x,cell.lo.x),min(box.lo.y,cell.lo.y)};
+                box.hi={max(box.hi.x,cell.hi.x),max(box.hi.y,cell.hi.y)};
+            }
+            return box;
+        };
+
+        vector<double> events{0.,input.zmax};
+        for (const auto& tile : prior) {
+            events.push_back(clamp(tile.z,0.,input.zmax));
+            events.push_back(clamp(tile.top(),0.,input.zmax));
+        }
+        sort(events.begin(),events.end());
+        events.erase(unique(events.begin(),events.end()),events.end());
+
+        vector<vector<cavity_filter::Window>> covers;
+        covers.reserve(prior.size());
+        for (const auto& tile : prior) {
+            auto& cover=covers.emplace_back(cavity_filter::inner_rectangles(tile.poly(),{tile.lo,tile.hi}));
+            for (auto& rect : cover) rect=rect.intersect({{0.,0.},{width,depth}});
+            erase_if(cover,[](auto rect){return rect.hi.x<=rect.lo.x || rect.hi.y<=rect.lo.y;});
+        }
+
+        struct Slice {
+            cavity_filter::Window bounds;
+            long double area;
+            double bottom,top;
+        };
+        vector<Slice> slices;
+        vector<long double> volumes;
+        vector<int> parent,rank;
+        auto add_node=[&](const Component& comp,double bottom,double top) {
+            const int id=static_cast<int>(volumes.size());
+            volumes.push_back(comp.area*(top-bottom));
+            if (largest_remaining_cavity_shape_prune)
+                slices.push_back({comp.bbox,comp.area,bottom,top});
+            parent.push_back(id);
+            rank.push_back(0);
+            return id;
+        };
+        function<int(int)> find=[&](int x) {
+            return parent[x]==x ? x : parent[x]=find(parent[x]);
+        };
+        auto unite=[&](int a,int b) {
+            a=find(a); b=find(b);
+            if (a==b) return;
+            if (rank[a]<rank[b]) swap(a,b);
+            parent[b]=a;
+            volumes[a]+=volumes[b];
+            if (rank[a]==rank[b]) ++rank[a];
+        };
+
+        vector<Component> previous;
+        vector<int> previous_nodes;
+        for (size_t slab=1;slab<events.size();++slab) {
+            const double lo=events[slab-1],hi=events[slab];
+            vector<cavity_filter::Window> blockers;
+            for (size_t i=0;i<prior.size();++i)
+                if (min(hi,prior[i].top())>max(lo,prior[i].z))
+                    blockers.insert(blockers.end(),covers[i].begin(),covers[i].end());
+            vector<double> xs{0.,width},ys{0.,depth};
+            for (const auto& blocker : blockers) {
+                xs.push_back(blocker.lo.x); xs.push_back(blocker.hi.x);
+                ys.push_back(blocker.lo.y); ys.push_back(blocker.hi.y);
+            }
+            sort(xs.begin(),xs.end());
+            sort(ys.begin(),ys.end());
+            xs.erase(unique(xs.begin(),xs.end()),xs.end());
+            ys.erase(unique(ys.begin(),ys.end()),ys.end());
+            const int nx=static_cast<int>(xs.size())-1, ny=static_cast<int>(ys.size())-1;
+            if (nx<=0 || ny<=0) continue;
+            vector<char> blocked(static_cast<size_t>(nx*ny),0);
+            for (const auto& blocker : blockers) {
+                const int ix0=static_cast<int>(lower_bound(xs.begin(),xs.end(),blocker.lo.x)-xs.begin());
+                const int ix1=static_cast<int>(lower_bound(xs.begin(),xs.end(),blocker.hi.x)-xs.begin());
+                const int iy0=static_cast<int>(lower_bound(ys.begin(),ys.end(),blocker.lo.y)-ys.begin());
+                const int iy1=static_cast<int>(lower_bound(ys.begin(),ys.end(),blocker.hi.y)-ys.begin());
+                for (int iy=iy0;iy<iy1;++iy)
+                    for (int ix=ix0;ix<ix1;++ix)
+                        if (ix>=0 && ix<nx && iy>=0 && iy<ny)
+                            blocked[static_cast<size_t>(iy*nx+ix)]=1;
+            }
+            vector<int> component(static_cast<size_t>(nx*ny),-1);
+            vector<Component> current;
+            vector<pair<int,int>> queue;
+            const int dx[4]={1,-1,0,0},dy[4]={0,0,1,-1};
+            for (int iy=0;iy<ny;++iy) for (int ix=0;ix<nx;++ix) {
+                const int start=iy*nx+ix;
+                if (blocked[start] || component[start]>=0) continue;
+                const int id=static_cast<int>(current.size());
+                current.push_back({});
+                queue.clear();
+                queue.emplace_back(ix,iy);
+                component[start]=id;
+                for (size_t head=0;head<queue.size();++head) {
+                    const auto [x,y]=queue[head];
+                    const cavity_filter::Window cell{{xs[x],ys[y]},{xs[x+1],ys[y+1]}};
+                    current.back().cells.push_back(cell);
+                    current.back().area+=static_cast<long double>(cell.hi.x-cell.lo.x)*(cell.hi.y-cell.lo.y);
+                    for (int k=0;k<4;++k) {
+                        const int nxcell=x+dx[k],nycell=y+dy[k];
+                        if (nxcell<0 || nxcell>=nx || nycell<0 || nycell>=ny) continue;
+                        const int next=nycell*nx+nxcell;
+                        if (blocked[next] || component[next]>=0) continue;
+                        component[next]=id;
+                        queue.emplace_back(nxcell,nycell);
+                    }
+                }
+                current.back().bbox=bbox_of(current.back().cells);
+            }
+            vector<int> nodes;
+            for (const auto& comp : current)
+                nodes.push_back(add_node(comp,lo,hi));
+            for (size_t i=0;i<previous.size();++i) for (size_t j=0;j<current.size();++j) {
+                if (!overlap(previous[i].bbox,current[j].bbox)) continue;
+                bool touching=false;
+                for (const auto& a : previous[i].cells) {
+                    for (const auto& b : current[j].cells)
+                        if (overlap(a,b)) {touching=true;break;}
+                    if (touching) break;
+                }
+                if (touching) unite(previous_nodes[i],nodes[j]);
+            }
+            previous=move(current);
+            previous_nodes=move(nodes);
+        }
+
+        long double largest=0;
+        for (size_t i=0;i<volumes.size();++i)
+            if (parent[i]==static_cast<int>(i)) largest=max(largest,volumes[i]);
+        // The component volume is an upper bound under the inner-cover free
+        // space model. If even that is smaller than the part, no placement can
+        // exist in any cavity of this state.
+        const double volume_guard=max(geometric_epsilon,1e-12*width*depth*input.zmax);
+        if (largest+volume_guard<part_volume) {
+            cavity_probe_volume_prunes.fetch_add(1,memory_order_relaxed);
+            cavity_probe_prunes.fetch_add(1,memory_order_relaxed);
+            return false;
+        }
+        if (largest_remaining_cavity_shape_prune) {
+            const auto start=chrono::steady_clock::now();
+            cavity_shape_checks.fetch_add(1,memory_order_relaxed);
+            for (size_t i=0;i<slices.size();++i) find(static_cast<int>(i));
+            const bool fits=any_of(shapes[type].begin(),shapes[type].end(),[&](const Form& form){
+                constexpr double guard=cavity_filter::margin;
+                const double volume=form.cavity_dimensions.area*form.height;
+                struct HeightSpan { double bottom=0,top=-numeric_limits<double>::infinity(); };
+                vector<HeightSpan> spans(slices.size());
+                // A prismatic footprint has to fit within a cross section
+                // at every height it occupies. Keep consecutive qualifying
+                // slabs in the same cavity, ignoring XY shifts between them.
+                for (size_t i=0;i<slices.size();++i) {
+                    const auto& slice=slices[i];
+                    const int root=parent[i];
+                    if (volumes[root]+volume_guard<volume) continue;
+                    if (slice.top-slice.bottom>2*guard &&
+                        !cavity_shape::can_fit_section(form.cavity_dimensions,slice.bounds,slice.area))
+                        continue;
+                    auto& span=spans[root];
+                    if (slice.bottom>span.top+guard) span.bottom=slice.bottom;
+                    span.top=max(span.top,slice.top);
+                    if ((!at_floor_only[type] || span.bottom<=guard) &&
+                        span.top-span.bottom+2*guard>=form.height)
+                        return true;
+                }
+                return false;
+            });
+            cavity_shape_ns.fetch_add(chrono::duration_cast<chrono::nanoseconds>(
+                chrono::steady_clock::now()-start).count(),memory_order_relaxed);
+            if (!fits) {
+                cavity_shape_prunes.fetch_add(1,memory_order_relaxed);
+                cavity_probe_prunes.fetch_add(1,memory_order_relaxed);
+                return false;
+            }
+        }
+        if (largest_remaining_cavity_exact_prune) {
+            ProfileScope exact_prune_profile(profile,ProfilePhase::cavity_exact_proof);
+            using cavity_nofit::Result;
+            using Milliseconds=chrono::duration<double,milli>;
+            const auto start=chrono::steady_clock::now();
+            auto proof_deadline=search_deadline;
+            if (cavity_proof_ms>0 && search_deadline>start &&
+                Milliseconds(search_deadline-start).count()>cavity_proof_ms)
+                proof_deadline=start+chrono::duration_cast<chrono::steady_clock::duration>(Milliseconds(cavity_proof_ms));
+            vector<cavity_nofit::Obstacle> obstacles;
+            obstacles.reserve(prior.size());
+            for (const auto& tile : prior) obstacles.push_back({&tile.poly(),tile.z,tile.top()});
+            auto run_exact_proof=[&](cavity_nofit::Budget& proof_budget) {
+                Result combined=Result::excluded;
+                for (const auto& form : shapes[type]) {
+                    const auto result=form.nofit_pieces
+                        ? cavity_nofit::check(form.poly,*form.nofit_pieces,form.height,{{0,0},{width,depth}},
+                                              input.zmax,obstacles,at_floor_only[type],proof_budget,
+                                              form.nofit_inner_radius)
+                        : Result::unresolved;
+                    if (result==Result::possible) {combined=result;break;}
+                    if (result==Result::unresolved) combined=result;
+                    if (proof_budget.expired()) {combined=Result::unresolved;break;}
+                }
+                return combined;
+            };
+
+            cavity_exact_checks.fetch_add(1,memory_order_relaxed);
+            record_exact_query_metric(type,prior);
+            cavity_nofit::Budget budget{proof_deadline};
+            budget.stop=stop;
+            budget.checkpoint_requested=checkpoint_requested;
+            budget.backend=backend;
+            budget.metrics_enabled=cavity_metrics;
+            budget.line_localization_enabled=cavity_line_localization;
+            budget.line_localization_cache_enabled=true;
+            budget.source_prescreen_enabled=cavity_source_prescreen;
+            budget.exact_cell_limit_exceeded=false;
+            const Result combined=run_exact_proof(budget);
+            cavity_exact_angles.fetch_add(budget.critical_angles,memory_order_relaxed);
+            cavity_exact_projections.fetch_add(budget.projections,memory_order_relaxed);
+            cavity_exact_core_exclusions.fetch_add(budget.core_exclusions,memory_order_relaxed);
+            cavity_arrangements_started.fetch_add(budget.arrangements_started,memory_order_relaxed);
+            cavity_arrangements_completed.fetch_add(budget.arrangements_completed,memory_order_relaxed);
+            cavity_event_equations.fetch_add(budget.event_equations,memory_order_relaxed);
+            const auto finish=chrono::steady_clock::now();
+            const double duration_ms=chrono::duration<double,milli>(finish-start).count();
+            cavity_exact_ns.fetch_add(chrono::duration_cast<chrono::nanoseconds>(
+                finish-start).count(),memory_order_relaxed);
+            const bool deadline_hit=finish>=proof_deadline;
+            record_exact_outcome_metric(combined,prior,duration_ms,deadline_hit,budget);
+            if (combined==Result::unresolved) {
+                cavity_exact_unresolved.fetch_add(1,memory_order_relaxed);
+                if (deadline_hit)
+                    cavity_exact_timeouts.fetch_add(1,memory_order_relaxed);
+
+                // Timeout audit: sample only unresolved exact checks, rerun the
+                // same active-solid proof with independent Budgets and a null
+                // backend. The production localization cache is explicitly
+                // bypassed by the audit Budget.
+                if (cavity_proof_audit>0) {
+                    const size_t claim=cavity_audit_claimed.fetch_add(1,memory_order_relaxed);
+                    if (claim<cavity_proof_audit) {
+                        if (cavity_proof_ms>0) {
+                            auto run_audit=[&](double multiplier) {
+                                const auto audit_start=chrono::steady_clock::now();
+                                const auto audit_deadline=audit_start+
+                                    chrono::duration_cast<chrono::steady_clock::duration>(
+                                        Milliseconds(cavity_proof_ms*multiplier));
+                                cavity_nofit::Budget audit_budget{audit_deadline};
+                                audit_budget.stop=nullptr;
+                                audit_budget.checkpoint_requested=nullptr;
+                                audit_budget.backend=nullptr;
+                                audit_budget.metrics_enabled=false;
+                                audit_budget.line_localization_enabled=cavity_line_localization;
+                                audit_budget.line_localization_cache_enabled=false;
+                                audit_budget.source_prescreen_enabled=cavity_source_prescreen;
+                                const auto result=run_exact_proof(audit_budget);
+                                const double seconds=chrono::duration<double>(
+                                    chrono::steady_clock::now()-audit_start).count();
+                                return pair{result,seconds};
+                            };
+                            const auto [result_2x,seconds_2x]=run_audit(2.);
+                            const auto [result_10x,seconds_10x]=run_audit(10.);
+                            record_audit_metric(result_2x,result_10x,seconds_2x,seconds_10x);
+                        } else {
+                            lock_guard lock(cavity_diag_mutex);
+                            ++cavity_diag.audit_skipped_nonpositive_budget;
+                        }
+                    }
+                }
+            }
+            if (combined==Result::excluded) {
+                cavity_exact_prunes.fetch_add(1,memory_order_relaxed);
+                cavity_probe_prunes.fetch_add(1,memory_order_relaxed);
+                return false;
+            }
+        }
+        cavity_probe_fits.fetch_add(1,memory_order_relaxed);
+        return true;
+    }
+
+    Json cavity_metrics_stats() const {
+        CavityDiagnosticsData data;
+        {
+            lock_guard lock(cavity_diag_mutex);
+            data=cavity_diag;
+        }
+        static constexpr array<const char*,9> duration_labels{
+            "lt_5_ms","5_to_20_ms","20_to_50_ms","50_to_100_ms","100_to_149_ms",
+            "149_to_200_ms","200_to_500_ms","500_to_1000_ms","ge_1000_ms"};
+        static constexpr array<const char*,8> count_labels{
+            "0","1_to_4","5_to_9","10_to_19","20_to_29","30_to_39","40_to_49","50_plus"};
+        Json duration(Json::Object{});
+        for (size_t i=0;i<duration_labels.size();++i)
+            duration[duration_labels[i]]=static_cast<int64_t>(data.exact_duration_histogram[i]);
+        Json depth_hist(Json::Object{});
+        Json remaining_hist(Json::Object{});
+        Json active_hist(Json::Object{});
+        for (size_t i=0;i<count_labels.size();++i) {
+            depth_hist[count_labels[i]]=static_cast<int64_t>(data.pruned_at_depth_histogram[i]);
+            remaining_hist[count_labels[i]]=static_cast<int64_t>(data.pruned_remaining_part_count_histogram[i]);
+            active_hist[count_labels[i]]=static_cast<int64_t>(data.active_solids_histogram[i]);
+        }
+        const double support_mean=data.support_line_samples ?
+            static_cast<double>(data.support_lines_sum/data.support_line_samples) : 0.;
+        const double active_mean=data.active_solids_samples ?
+            static_cast<double>(data.active_solids_sum/data.active_solids_samples) : 0.;
+        const double duplicate_rate=data.duplicate_stats_observed_queries ?
+            static_cast<double>(data.exact_query_duplicates_approx)/
+            static_cast<double>(data.duplicate_stats_observed_queries) : 0.;
+        const double average_prior_size=data.cavity_pruned_states ?
+            data.prior_size_sum/static_cast<double>(data.cavity_pruned_states) : 0.;
+        Json outcomes(Json::Object{
+            {"exact_check_calls",static_cast<int64_t>(data.exact_calls)},
+            {"exact_check_excluded",static_cast<int64_t>(data.exact_excluded)},
+            {"exact_check_possible",static_cast<int64_t>(data.exact_possible)},
+            {"exact_check_unresolved",static_cast<int64_t>(data.exact_unresolved)},
+            {"exact_check_timeouts",static_cast<int64_t>(data.exact_timeouts)},
+            {"exact_check_deadline_exceeded",static_cast<int64_t>(data.exact_deadline_exceeded)},
+            {"exact_check_incomplete_due_to_cell_limit",
+             static_cast<int64_t>(data.exact_incomplete_cell_limit)},
+            {"exact_check_worker_seconds",cavity_exact_ns.load(memory_order_relaxed)*1e-9}});
+        Json audit(Json::Object{
+            {"enabled",cavity_proof_audit>0},
+            {"audit_limit",static_cast<int64_t>(cavity_proof_audit)},
+            {"budget_multipliers",Json::Array{2,10}},
+            {"scope","sampled_unresolved_exact_checks"},
+            {"backend","null"},
+            {"audit_sampled",static_cast<int64_t>(data.audit_sampled)},
+            {"completed_2x",static_cast<int64_t>(data.completed_2x)},
+            {"completed_10x",static_cast<int64_t>(data.completed_10x)},
+            {"excluded_2x",static_cast<int64_t>(data.excluded_2x)},
+            {"excluded_10x",static_cast<int64_t>(data.excluded_10x)},
+            {"possible_2x",static_cast<int64_t>(data.possible_2x)},
+            {"possible_10x",static_cast<int64_t>(data.possible_10x)},
+            {"still_unresolved_2x",static_cast<int64_t>(data.still_unresolved_2x)},
+            {"still_unresolved_10x",static_cast<int64_t>(data.still_unresolved_10x)},
+            {"skipped_nonpositive_budget",
+             static_cast<int64_t>(data.audit_skipped_nonpositive_budget)},
+            {"audit_worker_seconds",data.audit_worker_seconds},
+            {"audit_worker_seconds_2x",data.audit_worker_seconds_2x},
+            {"audit_worker_seconds_10x",data.audit_worker_seconds_10x}});
+        Json duplicates(Json::Object{
+            {"exact_query_total",static_cast<int64_t>(data.exact_query_total)},
+            {"exact_query_unique_approx",static_cast<int64_t>(data.exact_query_unique_approx)},
+            {"exact_query_duplicates_approx",static_cast<int64_t>(data.exact_query_duplicates_approx)},
+            {"exact_duplicate_rate",duplicate_rate},
+            {"duplicate_stats_policy","hash_approx_capped"},
+            {"duplicate_stats_capacity",static_cast<int64_t>(cavity_duplicate_stats_capacity)},
+            {"duplicate_stats_observed_queries",
+             static_cast<int64_t>(data.duplicate_stats_observed_queries)},
+            {"duplicate_stats_capped",data.duplicate_stats_capped},
+            {"participates_in_correctness",false},
+            {"approximation_note",
+             "Canonical layout hash plus part type; hash collisions are possible. "
+             "Unique accounting stops at the fixed capacity and is diagnostic only."}});
+        Json subtree(Json::Object{
+            {"cavity_pruned_states",static_cast<int64_t>(data.cavity_pruned_states)},
+            {"pruned_at_depth_histogram",move(depth_hist)},
+            {"pruned_remaining_part_count_histogram",move(remaining_hist)},
+            {"pruned_total_remaining_quantity",
+             static_cast<int64_t>(data.pruned_total_remaining_quantity)},
+            {"average_prior_size_at_prune",average_prior_size},
+            {"proxy_semantics",
+             "State-level proxy only: counts rejected parent states and their remaining "
+             "inventory. It is not the number of descendant search-tree nodes removed."}});
+        Json support(Json::Object{
+            {"support_lines_before_localization",static_cast<int64_t>(data.support_lines_before)},
+            {"support_lines_after_localization",static_cast<int64_t>(data.support_lines_after)},
+            {"support_localization_checks",static_cast<int64_t>(data.support_localization_checks)},
+            {"support_localization_used",static_cast<int64_t>(data.support_localization_used)},
+            {"support_localization_fallback",static_cast<int64_t>(data.support_localization_fallback)},
+            {"support_lines_min",static_cast<int64_t>(data.support_line_samples ?
+                data.support_lines_min : 0)},
+            {"support_lines_mean",support_mean},
+            {"support_lines_max",static_cast<int64_t>(data.support_lines_max)},
+            {"active_solids_count_histogram",move(active_hist)},
+            {"active_solids_count_min",static_cast<int64_t>(data.active_solids_samples ?
+                data.active_solids_min : 0)},
+            {"active_solids_count_mean",active_mean},
+            {"active_solids_count_max",static_cast<int64_t>(data.active_solids_max)},
+            {"yaw_projection_checks",static_cast<int64_t>(data.yaw_projection_checks)},
+            {"support_localization_ms",data.support_localization_ms}});
+        Json phases(Json::Object{
+            {"exact_zero_angle_ms",data.exact_zero_angle_ms},
+            {"exact_free_space_ms",data.exact_free_space_ms},
+            {"support_line_generation_ms",data.support_line_generation_ms},
+            {"source_prescreen_ms",data.source_prescreen_ms},
+            {"critical_events_ms",data.critical_events_ms},
+            {"at_angle_verification_ms",data.at_angle_verification_ms},
+            {"core_exclusion_ms",data.core_exclusion_ms},
+            {"z_projection_setup_ms",data.z_projection_setup_ms}});
+        const double skipped_ratio=data.source_solids_before ?
+            static_cast<double>(data.source_solids_skipped)/
+            static_cast<double>(data.source_solids_before) : 0.;
+        const double center_cells_mean=data.source_center_cells_samples ?
+            static_cast<double>(data.source_center_cells_sum/
+                                static_cast<long double>(data.source_center_cells_samples)) : 0.;
+        Json fallback_reasons(Json::Object{
+            {"disabled",static_cast<int64_t>(data.source_prescreen_fallback_disabled)},
+            {"no_center_domain",
+             static_cast<int64_t>(data.source_prescreen_fallback_no_center_domain)},
+            {"budget_expired",
+             static_cast<int64_t>(data.source_prescreen_fallback_budget_expired)},
+            {"radius_invalid",
+             static_cast<int64_t>(data.source_prescreen_fallback_radius_invalid)},
+            {"no_reduction",
+             static_cast<int64_t>(data.source_prescreen_fallback_no_reduction)},
+            {"all_solids_skipped",
+             static_cast<int64_t>(data.source_prescreen_fallback_all_solids_skipped)},
+            {"exception_or_failure",
+             static_cast<int64_t>(data.source_prescreen_fallback_exception_or_failure)}});
+        Json source_prescreen(Json::Object{
+            {"enabled",cavity_source_prescreen},
+            {"checks",static_cast<int64_t>(data.source_prescreen_checks)},
+            {"used",static_cast<int64_t>(data.source_prescreen_used)},
+            {"fallback",static_cast<int64_t>(data.source_prescreen_fallback)},
+            {"center_domain_available",
+             static_cast<int64_t>(data.source_center_domain_available)},
+            {"center_domain_incomplete_cell_limit",
+             static_cast<int64_t>(data.source_center_domain_incomplete_cell_limit)},
+            {"center_domain_incomplete_budget",
+             static_cast<int64_t>(data.source_center_domain_incomplete_budget)},
+            {"center_cells_total",
+             static_cast<int64_t>(data.source_center_cells_total)},
+            {"center_cells_min",static_cast<int64_t>(
+                data.source_center_cells_samples ? data.source_center_cells_min : 0)},
+            {"center_cells_mean",center_cells_mean},
+            {"center_cells_max",static_cast<int64_t>(data.source_center_cells_max)},
+            {"solids_before",static_cast<int64_t>(data.source_solids_before)},
+            {"solids_after",static_cast<int64_t>(data.source_solids_after)},
+            {"solids_skipped",static_cast<int64_t>(data.source_solids_skipped)},
+            {"support_line_generation_ms",data.support_line_generation_ms},
+            {"source_prescreen_ms",data.source_prescreen_ms},
+            {"prescreen_before_free_space",
+             static_cast<int64_t>(data.source_prescreen_before_free_space)},
+            {"skipped_ratio",skipped_ratio},
+            {"fallback_reasons",move(fallback_reasons)}});
+        return Json::Object{
+            {"enabled",cavity_metrics},
+            {"exact_outcomes",move(outcomes)},
+            {"exact_duration_ms_histogram",move(duration)},
+            {"timeout_audit",move(audit)},
+            {"duplicate_queries",move(duplicates)},
+            {"subtree_proxy",move(subtree)},
+            {"support_lines",move(support)},
+            {"source_prescreen",move(source_prescreen)},
+            {"phase_timing_ms",move(phases)}};
+    }
+
+    Json cavity_prune_stats() const {
+        return Json::Object{{"enabled",largest_remaining_cavity_prune},
+            {"shape_enabled",largest_remaining_cavity_shape_prune},
+            {"shape_method",largest_remaining_cavity_shape_prune ? "section_dimensions" : "disabled"},
+            {"exact_enabled",largest_remaining_cavity_exact_prune},
+            {"cavity_proof_budget_ms",cavity_proof_ms},
+            {"checks",static_cast<int64_t>(cavity_probe_checks.load(memory_order_relaxed))},
+            {"fits",static_cast<int64_t>(cavity_probe_fits.load(memory_order_relaxed))},
+            {"prunes",static_cast<int64_t>(cavity_probe_prunes.load(memory_order_relaxed))},
+            {"cavity_volume_prunes",static_cast<int64_t>(cavity_probe_volume_prunes.load(memory_order_relaxed))},
+            {"cavity_shape_checks",static_cast<int64_t>(cavity_shape_checks.load(memory_order_relaxed))},
+            {"cavity_shape_prunes",static_cast<int64_t>(cavity_shape_prunes.load(memory_order_relaxed))},
+            {"cavity_shape_worker_seconds",cavity_shape_ns.load(memory_order_relaxed)*1e-9},
+            {"cavity_exact_checks",static_cast<int64_t>(cavity_exact_checks.load(memory_order_relaxed))},
+            {"cavity_exact_prunes",static_cast<int64_t>(cavity_exact_prunes.load(memory_order_relaxed))},
+            {"cavity_exact_unresolved",static_cast<int64_t>(cavity_exact_unresolved.load(memory_order_relaxed))},
+            {"cavity_exact_critical_angles",static_cast<int64_t>(cavity_exact_angles.load(memory_order_relaxed))},
+            {"cavity_exact_projections",static_cast<int64_t>(cavity_exact_projections.load(memory_order_relaxed))},
+            {"cavity_exact_core_exclusions",static_cast<int64_t>(cavity_exact_core_exclusions.load(memory_order_relaxed))},
+            {"cavity_exact_arrangements_started",static_cast<int64_t>(cavity_arrangements_started.load(memory_order_relaxed))},
+            {"cavity_exact_arrangements_completed",static_cast<int64_t>(cavity_arrangements_completed.load(memory_order_relaxed))},
+            {"cavity_exact_event_equations",static_cast<int64_t>(cavity_event_equations.load(memory_order_relaxed))},
+            {"cavity_exact_timeouts",static_cast<int64_t>(cavity_exact_timeouts.load(memory_order_relaxed))},
+            {"cavity_exact_worker_seconds",cavity_exact_ns.load(memory_order_relaxed)*1e-9},
+            {"cavity_metrics",cavity_metrics_stats()}};
+    }
+
+    bool cavity_allows_layout(const Layout& layout,chrono::steady_clock::time_point deadline,
+                              const atomic<bool>* stop=nullptr,const atomic<bool>* checkpoint_requested=nullptr,
+                              WorkerProfile* profile=nullptr) const {
+        ProfileScope gate_profile(profile,ProfilePhase::cavity_layout_gate);
+        const size_t type=largest_remaining_type(layout);
+        return type>=shapes.size() || has_geometric_cavity_room(type,layout,deadline,stop,checkpoint_requested,nullptr,profile);
+    }
+
+    bool height_ok(double top) const {
+        return strict_limit ? top<input.zmax-geometric_epsilon : top<=input.zmax+geometric_epsilon;
+    }
+
+    Key key(const Layout& boxes) const {
+        return layout_key(boxes,width,depth,symmetry,square.corner_guide || square.adjacent_wall_band);
+    }
+
+    bool avoids_square_layer(size_t type, const Poly& footprint, double height) const {
+        if (square.side<=0 || square.members[type]) return false;
+        if (poly_area_abs(footprint)>width*depth-square.side*square.side+geometric_epsilon) return true;
+        const auto& shape=input.parts[type].versions.front().shape;
+        if (shape.kind!=ShapeDef::Kind::Box) return false;
+        Vec3 box=shape.base_box_size;
+        array<double,3> sides{box.x,box.y,box.z};
+        auto vertical=find(sides.begin(),sides.end(),height);
+        if (vertical==sides.end()) return false;
+        *vertical=numeric_limits<double>::infinity();
+        const double radius=*min_element(sides.begin(),sides.end())*.5;
+        // A contained disk's centre must fall inside every possible position of
+        // the axis-aligned square if both clear strips are thinner than its radius.
+        // At equality the centre can touch a corner of the square, but the
+        // positive-radius disk still overlaps it with positive area.
+        return radius>=max(width,depth)-square.side;
+    }
+
+    // An uncovered straight segment on a fully tiled square boundary must
+    // be filled by whole edges of remaining pieces. The sums also allow
+    // repeated use of any input edge, so the check only proves impossibility.
+    static vector<double> edge_sums(vector<double> lengths, size_t count, double side) {
+        auto unique_lengths=[](vector<double>& values) {
+            sort(values.begin(),values.end());
+            values.erase(unique(values.begin(),values.end(),[](double a,double b) {
+                return abs(a-b)<geometric_epsilon;
+            }),values.end());
+        };
+        unique_lengths(lengths);
+        vector<double> sums{0};
+        for (size_t i=0; i<count; ++i) {
+            vector<double> next=sums;
+            for (double sum : sums) for (double edge : lengths)
+                if (sum+edge<=side+geometric_epsilon) next.push_back(sum+edge);
+            unique_lengths(next);
+            if (next==sums) break;
+            if (next.size()>10000) return {};
+            sums=move(next);
+        }
+        return sums;
+    }
+
+    bool can_finish_square_edges(const Tile& tile, const Layout& prior) const {
+        if (square.allowed_edge_sums.empty()) return true;
+        double tolerance=(quantity+1)*geometric_epsilon;
+        auto fillable=[&](double gap) {
+            if (gap<tolerance) return true;
+            auto p=lower_bound(square.allowed_edge_sums.begin(),square.allowed_edge_sums.end(),gap-tolerance);
+            return p!=square.allowed_edge_sums.end() && *p<=gap+tolerance;
+        };
+        array<vector<pair<double,double>>,4> covered;
+        auto read=[&](const Tile& p) {
+            const auto& q=p.poly().outer;
+            for (size_t i=0;i<q.size();++i) {
+                Vec2 a=q[i]-square.origin,b=q[(i+1)%q.size()]-square.origin;
+                for (int axis=0;axis<2;++axis) {
+                    double av=axis?a.y:a.x,bv=axis?b.y:b.x;
+                    for (int far=0;far<2;++far) {
+                        double edge=far?square.side:0;
+                        if (abs(av-edge)>geometric_epsilon || abs(bv-edge)>geometric_epsilon) continue;
+                        double u=axis?a.x:a.y,v=axis?b.x:b.y;
+                        covered[axis*2+far].emplace_back(min(u,v),max(u,v));
+                    }
+                }
+            }
+        };
+        read(tile);
+        for (const auto& p : prior) if (square.members[p.type]) read(p);
+        for (auto& lane : covered) {
+            sort(lane.begin(),lane.end());
+            double end=0;
+            for (auto [lo,hi] : lane) {
+                if (!fillable(lo-end)) return false;
+                end=max(end,hi);
+            }
+            if (!fillable(square.side-end)) return false;
+        }
+        return true;
+    }
+
+    bool fits_square_group(const Tile& tile, const Layout& prior) const {
+        if (square.side<=0) return true;
+        auto vertically_overlaps=[&](const Tile& other) {
+            return min(tile.top(),other.top())-max(tile.z,other.z)>geometric_epsilon;
+        };
+        if (!square.members[tile.type]) {
+            if (!avoids_square_layer(tile.type,tile.poly(),tile.height)) return true;
+            return none_of(prior.begin(),prior.end(),[&](const Tile& placed) {
+                return square.members[placed.type] && vertically_overlaps(placed);
+            });
+        }
+        Vec2 lo=tile.poly().outer.front(), hi=lo;
+        auto grow=[&](const Poly& p) {
+            for (Vec2 q : p.outer) {
+                lo.x=min(lo.x,q.x); hi.x=max(hi.x,q.x);
+                lo.y=min(lo.y,q.y); hi.y=max(hi.y,q.y);
+            }
+        };
+        grow(tile.poly());
+        if ((square.corner_guide || square.wall_band) &&
+            (lo.x<square.origin.x-geometric_epsilon || lo.y<square.origin.y-geometric_epsilon ||
+             hi.x>square.origin.x+square.side+geometric_epsilon ||
+             hi.y>square.origin.y+square.side+geometric_epsilon)) return false;
+        for (const auto& placed : prior) {
+            if (square.members[placed.type]) {
+                if (abs(tile.z-placed.z)>geometric_epsilon) return false;
+                grow(placed.poly());
+            } else if (vertically_overlaps(placed) && avoids_square_layer(placed.type,placed.poly(),placed.height)) {
+                return false;
+            }
+        }
+        return hi.x-lo.x<=square.side+geometric_epsilon && hi.y-lo.y<=square.side+geometric_epsilon &&
+               can_finish_square_edges(tile,prior);
+    }
+
+    static Poly rotate(const Poly& poly, double c, double s) {
+        Poly out=poly;
+        auto turn=[&](Vec2& q) { q={c*q.x-s*q.y,s*q.x+c*q.y}; };
+        for (auto& q : out.outer) turn(q);
+        for (auto& hole : out.holes) for (auto& q : hole) turn(q);
+        return out;
+    }
+
+    vector<SideFace> anchor_faces(const Poly& poly, bool fitted=false) const {
+        auto faces=fitted ?
+            contact_bands::fitted_faces(poly,nominal_three_contacts ? .35 : min(.35,contact_tol*.175))
+            : build_side_faces(poly);
+        if (max_anchor_faces && faces.size()>max_anchor_faces) {
+            stable_sort(faces.begin(),faces.end(),[](const SideFace& a,const SideFace& b) {
+                return len2(a.b-a.a)>len2(b.b-b.a);
+            });
+            faces.resize(max_anchor_faces);
+        }
+        return faces;
+    }
+
+    // Build candidate-generation side anchors from parsed line features.
+    // Arc/circle features are deliberately excluded here: they are consumed by
+    // the typed contact equations in feature_contact_primitives().  Expanding
+    // them into tangent SideFaces is exactly the approximation this backend
+    // removes.
+    vector<SideFace> feature_anchor_faces(const Form& form,bool fitted=false) const {
+        if (!use_contour_features || !form.contour_features)
+            return anchor_faces(form.poly,fitted);
+        {
+            lock_guard lock(contour_anchor_cache_mutex);
+            auto found=contour_anchor_cache.find(&form);
+            if (found!=contour_anchor_cache.end()) {
+                contour_anchor_cache_hits.fetch_add(1,memory_order_relaxed);
+                return found->second;
+            }
+        }
+        const Poly& poly=form.poly;
+        vector<SideFace> faces;
+        const double probe_eps=max(1e-6,min(1e-3,min(width,depth)*1e-6));
+        auto outward_normal=[&](Vec2 q,Vec2 candidate) {
+            Vec2 a=q+candidate*probe_eps;
+            Vec2 b=q-candidate*probe_eps;
+            const bool outside_a=point_in_poly(a,poly,1e-6)<0;
+            const bool outside_b=point_in_poly(b,poly,1e-6)<0;
+            if (outside_b && !outside_a) return candidate*-1.0;
+            return candidate;
+        };
+        auto add_face=[&](Vec2 a,Vec2 b,Vec2 normal,double feature_length) {
+            double length=len2(b-a);
+            if (length<contour_anchor_min_length_mm) return;
+            double normal_length=len2(normal);
+            if (normal_length<=geometric_epsilon) return;
+            normal=normal/normal_length;
+            normal=outward_normal((a+b)*.5,normal);
+            faces.push_back({normal,a,b,dot2(normal,a),0.0});
+            (void)feature_length;
+        };
+        auto process_feature=[&](const ContourFeature& f) {
+            if (!f.candidate_anchor) return;
+            if (f.kind==ContourFeature::Kind::Line) {
+                add_face(f.p0,f.p1,perp_right(f.p1-f.p0),f.length_mm);
+            } else if (f.kind==ContourFeature::Kind::Polyline) {
+                for (size_t i=1;i<f.points.size();++i) {
+                    Vec2 a=f.points[i-1],b=f.points[i];
+                    double length=dist2(a,b);
+                    add_face(a,b,perp_right(b-a),length);
+                }
+            }
+            // Arc/circle features are consumed directly by the typed
+            // contact backend below.  They must not be expanded into tangent
+            // SideFaces here: doing that was the yaw explosion this backend
+            // rewrite removes.
+        };
+        for (const auto& f : form.contour_features->outer) process_feature(f);
+        for (const auto& hole : form.contour_features->holes)
+            for (const auto& f : hole) process_feature(f);
+        // Features are authoritative even if they contain only arcs/circles
+        // for this form.  Falling back to raw polygon edges would silently
+        // recreate the removed chord/tangent approximation.
+        if (faces.empty() && !form.contour_features->present) return anchor_faces(form.poly,fitted);
+        contour_anchor_face_builds.fetch_add(1,memory_order_relaxed);
+        contour_anchor_faces_emitted.fetch_add(faces.size(),memory_order_relaxed);
+        if (max_anchor_faces && faces.size()>max_anchor_faces) {
+            stable_sort(faces.begin(),faces.end(),[](const SideFace& a,const SideFace& b) {
+                return len2(a.b-a.a)>len2(b.b-b.a);
+            });
+            faces.resize(max_anchor_faces);
+        }
+        {
+            lock_guard lock(contour_anchor_cache_mutex);
+            if (contour_anchor_cache.size()>=4096) contour_anchor_cache.clear();
+            contour_anchor_cache.emplace(&form,faces);
+        }
+        return faces;
+    }
+
+    shared_ptr<const FeatureContactSet> feature_contact_primitives(const Form& form) const {
+        if (!use_contour_features || !form.contour_features) return {};
+        {
+            lock_guard lock(contour_contact_cache_mutex);
+            auto found=contour_contact_cache.find(&form);
+            if (found!=contour_contact_cache.end()) return found->second;
+        }
+        const Poly& poly=form.poly;
+        auto set=make_shared<FeatureContactSet>();
+        const double probe_eps=max(1e-5,min(0.5,min(width,depth)*1e-5+1e-6));
+        auto outward_normal=[&](Vec2 q,Vec2 candidate) {
+            Vec2 a=q+candidate*probe_eps;
+            Vec2 b=q-candidate*probe_eps;
+            const bool outside_a=point_in_poly(a,poly,1e-6)<0;
+            const bool outside_b=point_in_poly(b,poly,1e-6)<0;
+            if (outside_b && !outside_a) return candidate*-1.0;
+            return candidate;
+        };
+        auto radial_side=[&](const ContourFeature& f,double sweep) {
+            int plus_out=0,minus_out=0;
+            const double radial_probe=max(1e-4,min(0.5,0.5*f.max_error_mm+1e-4));
+            for (double t : {0.2,0.5,0.8}) {
+                const double angle=f.start_angle_deg*PI/180.0+sweep*t;
+                const Vec2 radial{cos(angle),sin(angle)};
+                const Vec2 q=f.center+radial*f.radius;
+                const bool plus=point_in_poly(q+radial*radial_probe,poly,1e-6)<0;
+                const bool minus=point_in_poly(q-radial*radial_probe,poly,1e-6)<0;
+                if (plus&&!minus) ++plus_out;
+                else if (minus&&!plus) ++minus_out;
+            }
+            if (plus_out>minus_out) return 1;
+            if (minus_out>plus_out) return -1;
+            // Degenerate predicate (for example a fitted arc that is several
+            // millimetres from the exact contour).  Traversal orientation is
+            // the least surprising fallback, and exact collision remains the
+            // final authority.
+            return f.ccw ? 1 : -1;
+        };
+        auto add_line=[&](Vec2 a,Vec2 b) {
+            const double length=len2(b-a);
+            if (length+geometric_epsilon<contour_anchor_min_length_mm) return;
+            Vec2 normal=perp_right(b-a);
+            if (len2(normal)<=geometric_epsilon) return;
+            normal=normal/len2(normal);
+            normal=outward_normal((a+b)*0.5,normal);
+            set->primitives.emplace_back(LineContact{a,b,normal,dot2(normal,a),0.0});
+            ++set->line_count;
+        };
+        auto process_feature=[&](const ContourFeature& f) {
+            if (!f.candidate_anchor) return;
+            if (f.kind==ContourFeature::Kind::Line) {
+                add_line(f.p0,f.p1);
+                return;
+            }
+            if (f.kind==ContourFeature::Kind::Polyline) {
+                for (size_t i=1;i<f.points.size();++i) add_line(f.points[i-1],f.points[i]);
+                return;
+            }
+            if (f.kind!=ContourFeature::Kind::Arc && f.kind!=ContourFeature::Kind::Circle) return;
+            if (!(f.radius>0) || !isfinite(f.radius)) return;
+            if (f.radius<contour_arc_candidate_min_radius_mm) return;
+            if (f.length_mm<contour_anchor_min_length_mm) return;
+            if (f.length_mm<contour_arc_candidate_min_length_mm) return;
+            const bool full=f.kind==ContourFeature::Kind::Circle || fabs(f.sweep_deg)>=360.0-1e-6;
+            double sweep=full ? 2.0*PI : f.sweep_deg*PI/180.0;
+            if (!isfinite(sweep) || fabs(sweep)<=1e-9) return;
+            const int side=radial_side(f,sweep);
+            if (full) {
+                set->primitives.emplace_back(CircleContact{f.center,f.radius,side,f.max_error_mm});
+                ++set->circle_count;
+            } else {
+                const double start=f.start_angle_deg*PI/180.0;
+                set->primitives.emplace_back(ArcContact{f.center,f.radius,start,start+sweep,sweep,
+                                                        f.ccw,side,f.max_error_mm});
+                ++set->arc_count;
+            }
+        };
+        for (const auto& f : form.contour_features->outer) process_feature(f);
+        for (const auto& hole : form.contour_features->holes)
+            for (const auto& f : hole) process_feature(f);
+        contour_typed_anchor_builds.fetch_add(1,memory_order_relaxed);
+        contour_typed_anchors_emitted.fetch_add(set->primitives.size(),memory_order_relaxed);
+        {
+            lock_guard lock(contour_contact_cache_mutex);
+            if (contour_contact_cache.size()>=4096) contour_contact_cache.clear();
+            contour_contact_cache.emplace(&form,set);
+        }
+        return set;
+    }
+
+    vector<ContactPrimitive> target_contact_primitives(const Tile& tile) const {
+        vector<ContactPrimitive> out;
+        if (!use_contour_features || !tile.has_profile_pose ||
+            tile.type>=shapes.size() || tile.profile_form_index>=shapes[tile.type].size())
+            return out;
+        const Form& form=shapes[tile.type][tile.profile_form_index];
+        auto local=feature_contact_primitives(form);
+        if (!local) return out;
+        out.reserve(local->primitives.size());
+        for (const auto& contact : local->primitives)
+            out.push_back(transform_contact(contact,tile.profile_c,tile.profile_s,tile.profile_origin));
+        return out;
+    }
+
+    vector<SideFace> target_anchor_faces(const Tile& tile,bool fitted=false) const {
+        if (!use_contour_features || !tile.has_profile_pose ||
+            tile.type>=shapes.size() || tile.profile_form_index>=shapes[tile.type].size())
+            return anchor_faces(tile.poly(),fitted);
+        const Form& form=shapes[tile.type][tile.profile_form_index];
+        if (!form.contour_features) return anchor_faces(tile.poly(),fitted);
+        vector<SideFace> local=feature_anchor_faces(form,false);
+        const double c=tile.profile_c,s=tile.profile_s;
+        auto turn=[&](Vec2 q) { return Vec2{c*q.x-s*q.y,s*q.x+c*q.y}+tile.profile_origin; };
+        for (auto& side : local) {
+            side.a=turn(side.a);
+            side.b=turn(side.b);
+            side.normal={c*side.normal.x-s*side.normal.y,s*side.normal.x+c*side.normal.y};
+            side.offset=dot2(side.normal,side.a);
+        }
+        return local;
+    }
+
+    const ContourFeature* whole_circle_feature(const Form& form) const {
+        if (!use_contour_features || !form.contour_features) return nullptr;
+        if (form.contour_features->outer.size()!=1 || !form.poly.holes.empty()) return nullptr;
+        for (const auto& hole : form.contour_features->holes)
+            if (!hole.empty()) return nullptr;
+        const auto& f=form.contour_features->outer.front();
+        return f.kind==ContourFeature::Kind::Circle ? &f : nullptr;
+    }
+
+    void merge_contour_feature_metrics(const Model& other) {
+        auto add_atomic=[](atomic<uint64_t>& dst,const atomic<uint64_t>& src) {
+            dst.fetch_add(src.load(memory_order_relaxed),memory_order_relaxed);
+        };
+        add_atomic(contour_anchor_face_builds,other.contour_anchor_face_builds);
+        add_atomic(contour_anchor_faces_emitted,other.contour_anchor_faces_emitted);
+        add_atomic(contour_anchor_cache_hits,other.contour_anchor_cache_hits);
+        add_atomic(contour_yaw_candidates,other.contour_yaw_candidates);
+        add_atomic(contour_circle_contact_checks,other.contour_circle_contact_checks);
+        add_atomic(contour_circle_origins_emitted,other.contour_circle_origins_emitted);
+        add_atomic(contour_circle_analytic_passes,other.contour_circle_analytic_passes);
+        add_atomic(contour_circle_line_targets_total,other.contour_circle_line_targets_total);
+        add_atomic(contour_circle_unique_line_groups_total,other.contour_circle_unique_line_groups_total);
+        add_atomic(contour_circle_origin_duplicates,other.contour_circle_origin_duplicates);
+        add_atomic(contour_typed_anchor_builds,other.contour_typed_anchor_builds);
+        add_atomic(contour_typed_anchors_emitted,other.contour_typed_anchors_emitted);
+        add_atomic(contour_typed_matches_considered,other.contour_typed_matches_considered);
+        add_atomic(contour_typed_pairs_considered,other.contour_typed_pairs_considered);
+        add_atomic(contour_typed_origins_emitted,other.contour_typed_origins_emitted);
+        add_atomic(contour_typed_line_arc,other.contour_typed_line_arc);
+        add_atomic(contour_typed_arc_line,other.contour_typed_arc_line);
+        add_atomic(contour_typed_arc_arc,other.contour_typed_arc_arc);
+        add_atomic(contour_typed_circle_line,other.contour_typed_circle_line);
+        add_atomic(contour_typed_circle_arc,other.contour_typed_circle_arc);
+        add_atomic(contour_typed_circle_circle,other.contour_typed_circle_circle);
+        add_atomic(contour_typed_pairs_spatially_rejected,other.contour_typed_pairs_spatially_rejected);
+        add_atomic(contour_typed_matches_cavity_rejected,other.contour_typed_matches_cavity_rejected);
+        add_atomic(contour_typed_matches_attempted,other.contour_typed_matches_attempted);
+        add_atomic(contour_placements_calls,other.contour_placements_calls);
+        add_atomic(contour_yaw_lists_built,other.contour_yaw_lists_built);
+        add_atomic(contour_yaw_entries_total,other.contour_yaw_entries_total);
+        auto update_max_atomic=[](atomic<uint64_t>& dst,const atomic<uint64_t>& src) {
+            uint64_t value=src.load(memory_order_relaxed),old=dst.load(memory_order_relaxed);
+            while(old<value && !dst.compare_exchange_weak(old,value,memory_order_relaxed)) {}
+        };
+        update_max_atomic(contour_yaw_entries_max,other.contour_yaw_entries_max);
+        add_atomic(contour_typed_blocks,other.contour_typed_blocks);
+        add_atomic(contour_typed_constraints_total,other.contour_typed_constraints_total);
+        update_max_atomic(contour_typed_constraints_max,other.contour_typed_constraints_max);
+        add_atomic(contour_typed_pair_checks_total,other.contour_typed_pair_checks_total);
+        update_max_atomic(contour_typed_pair_checks_max,other.contour_typed_pair_checks_max);
+        add_atomic(contour_typed_yaws_with_constraints,other.contour_typed_yaws_with_constraints);
+        add_atomic(contour_yaw_normal_pairs_raw,other.contour_yaw_normal_pairs_raw);
+        add_atomic(contour_typed_arc_arc_normal_rejected,other.contour_typed_arc_arc_normal_rejected);
+        add_atomic(contour_typed_match_arc_line,other.contour_typed_match_arc_line);
+        add_atomic(contour_typed_match_line_arc,other.contour_typed_match_line_arc);
+        add_atomic(contour_typed_match_arc_arc,other.contour_typed_match_arc_arc);
+        add_atomic(contour_typed_match_circle_line,other.contour_typed_match_circle_line);
+        add_atomic(contour_typed_match_circle_arc,other.contour_typed_match_circle_arc);
+        add_atomic(contour_typed_match_circle_circle,other.contour_typed_match_circle_circle);
+        add_atomic(contour_typed_blocks_skipped_no_typed,other.contour_typed_blocks_skipped_no_typed);
+        add_atomic(contour_typed_contact_relations_examined,other.contour_typed_contact_relations_examined);
+        add_atomic(contour_typed_origin_bounds_rejected,other.contour_typed_origin_bounds_rejected);
+        add_atomic(contour_yaw_moving_directions_unique_total,other.contour_yaw_moving_directions_unique_total);
+        add_atomic(contour_yaw_target_directions_unique_total,other.contour_yaw_target_directions_unique_total);
+        add_atomic(contour_target_anchors_buried_filtered,other.contour_target_anchors_buried_filtered);
+        add_atomic(contour_typed_targets_buried_filtered,other.contour_typed_targets_buried_filtered);
+        add_atomic(contour_yaw_quantized_unique_total,other.contour_yaw_quantized_unique_total);
+        add_atomic(contour_yaw_moving_normals_total,other.contour_yaw_moving_normals_total);
+        add_atomic(contour_yaw_target_normals_total,other.contour_yaw_target_normals_total);
+        update_max_atomic(contour_yaw_normal_count_max,other.contour_yaw_normal_count_max);
+    }
+
+    Json contour_feature_stats() const {
+        size_t forms_with_features=0,feature_count=0;
+        size_t arc_features=0,arc_candidate_features=0;
+        auto count_feature=[&](const ContourFeature& f) {
+            if (f.kind!=ContourFeature::Kind::Arc) return;
+            ++arc_features;
+            if (f.candidate_anchor &&
+                f.radius>=contour_arc_candidate_min_radius_mm &&
+                f.length_mm>=contour_arc_candidate_min_length_mm &&
+                f.length_mm>=contour_anchor_min_length_mm)
+                ++arc_candidate_features;
+        };
+        for (const auto& type_forms : shapes) for (const auto& form : type_forms) {
+            if (!form.contour_features) continue;
+            ++forms_with_features;
+            feature_count+=form.contour_features->outer.size();
+            for (const auto& f : form.contour_features->outer) count_feature(f);
+            for (const auto& hole : form.contour_features->holes) {
+                feature_count+=hole.size();
+                for (const auto& f : hole) count_feature(f);
+            }
+        }
+        const uint64_t placement_calls=contour_placements_calls.load(memory_order_relaxed);
+        const uint64_t yaw_lists=contour_yaw_lists_built.load(memory_order_relaxed);
+        const uint64_t yaw_entries=contour_yaw_entries_total.load(memory_order_relaxed);
+        const uint64_t typed_attempts=contour_typed_matches_attempted.load(memory_order_relaxed);
+        const uint64_t typed_pairs=contour_typed_pairs_considered.load(memory_order_relaxed);
+        const uint64_t typed_origins=contour_typed_origins_emitted.load(memory_order_relaxed);
+        auto per_call=[&](uint64_t value) {
+            return placement_calls ? static_cast<double>(value)/static_cast<double>(placement_calls) : 0.0;
+        };
+        auto per_list=[&](uint64_t value) {
+            return yaw_lists ? static_cast<double>(value)/static_cast<double>(yaw_lists) : 0.0;
+        };
+        return Json(Json::Object{
+            {"enabled",use_contour_features},
+            {"forms_with_features",static_cast<int64_t>(forms_with_features)},
+            {"features_in_forms",static_cast<int64_t>(feature_count)},
+            {"arc_features_total",static_cast<int64_t>(arc_features)},
+            {"arc_features_candidate_eligible",static_cast<int64_t>(arc_candidate_features)},
+            {"anchor_face_batches_built",static_cast<int64_t>(
+                contour_anchor_face_builds.load(memory_order_relaxed))},
+            {"anchor_faces_emitted",static_cast<int64_t>(
+                contour_anchor_faces_emitted.load(memory_order_relaxed))},
+            {"anchor_face_cache_hits",static_cast<int64_t>(
+                contour_anchor_cache_hits.load(memory_order_relaxed))},
+            {"yaw_candidates_considered",static_cast<int64_t>(
+                contour_yaw_candidates.load(memory_order_relaxed))},
+            {"circle_contact_equations_checked",static_cast<int64_t>(
+                contour_circle_contact_checks.load(memory_order_relaxed))},
+            {"circle_analytic_passes",static_cast<int64_t>(
+                contour_circle_analytic_passes.load(memory_order_relaxed))},
+            {"circle_line_targets_total",static_cast<int64_t>(
+                contour_circle_line_targets_total.load(memory_order_relaxed))},
+            {"circle_unique_line_groups_total",static_cast<int64_t>(
+                contour_circle_unique_line_groups_total.load(memory_order_relaxed))},
+            {"circle_origin_duplicates_within_pass",static_cast<int64_t>(
+                contour_circle_origin_duplicates.load(memory_order_relaxed))},
+            {"circle_origins_emitted",static_cast<int64_t>(
+                contour_circle_origins_emitted.load(memory_order_relaxed))},
+            {"typed_contact_batches_built",static_cast<int64_t>(
+                contour_typed_anchor_builds.load(memory_order_relaxed))},
+            {"typed_contacts_emitted",static_cast<int64_t>(
+                contour_typed_anchors_emitted.load(memory_order_relaxed))},
+            {"typed_matches_considered",static_cast<int64_t>(
+                contour_typed_matches_considered.load(memory_order_relaxed))},
+            {"typed_pairs_considered",static_cast<int64_t>(
+                contour_typed_pairs_considered.load(memory_order_relaxed))},
+            {"typed_origins_emitted",static_cast<int64_t>(
+                contour_typed_origins_emitted.load(memory_order_relaxed))},
+            {"typed_line_arc_pairs",static_cast<int64_t>(
+                contour_typed_line_arc.load(memory_order_relaxed))},
+            {"typed_arc_line_pairs",static_cast<int64_t>(
+                contour_typed_arc_line.load(memory_order_relaxed))},
+            {"typed_arc_arc_pairs",static_cast<int64_t>(
+                contour_typed_arc_arc.load(memory_order_relaxed))},
+            {"typed_circle_line_pairs",static_cast<int64_t>(
+                contour_typed_circle_line.load(memory_order_relaxed))},
+            {"typed_circle_arc_pairs",static_cast<int64_t>(
+                contour_typed_circle_arc.load(memory_order_relaxed))},
+            {"typed_circle_circle_pairs",static_cast<int64_t>(
+                contour_typed_circle_circle.load(memory_order_relaxed))},
+            {"typed_pairs_spatially_rejected",static_cast<int64_t>(
+                contour_typed_pairs_spatially_rejected.load(memory_order_relaxed))},
+            {"typed_matches_cavity_rejected",static_cast<int64_t>(
+                contour_typed_matches_cavity_rejected.load(memory_order_relaxed))},
+            {"typed_matches_attempted",static_cast<int64_t>(
+                contour_typed_matches_attempted.load(memory_order_relaxed))},
+            {"placements_calls",static_cast<int64_t>(
+                contour_placements_calls.load(memory_order_relaxed))},
+            {"yaw_lists_built",static_cast<int64_t>(
+                contour_yaw_lists_built.load(memory_order_relaxed))},
+            {"yaw_entries_total",static_cast<int64_t>(
+                contour_yaw_entries_total.load(memory_order_relaxed))},
+            {"yaw_entries_max",static_cast<int64_t>(
+                contour_yaw_entries_max.load(memory_order_relaxed))},
+            {"typed_blocks",static_cast<int64_t>(
+                contour_typed_blocks.load(memory_order_relaxed))},
+            {"typed_constraints_total",static_cast<int64_t>(
+                contour_typed_constraints_total.load(memory_order_relaxed))},
+            {"typed_constraints_max",static_cast<int64_t>(
+                contour_typed_constraints_max.load(memory_order_relaxed))},
+            {"typed_pair_checks_total",static_cast<int64_t>(
+                contour_typed_pair_checks_total.load(memory_order_relaxed))},
+            {"typed_pair_checks_max",static_cast<int64_t>(
+                contour_typed_pair_checks_max.load(memory_order_relaxed))},
+            {"yaw_entries_per_placement_call",per_call(yaw_entries)},
+            {"yaw_entries_per_list",per_list(yaw_entries)},
+            {"typed_constraint_attempts_per_placement_call",per_call(typed_attempts)},
+            {"typed_pair_checks_per_placement_call",per_call(typed_pairs)},
+            {"typed_origins_per_placement_call",per_call(typed_origins)},
+            {"typed_yaws_with_constraints",static_cast<int64_t>(
+                contour_typed_yaws_with_constraints.load(memory_order_relaxed))},
+            {"yaw_normal_pairs_raw",static_cast<int64_t>(
+                contour_yaw_normal_pairs_raw.load(memory_order_relaxed))},
+            {"yaw_quantized_unique_total",static_cast<int64_t>(
+                contour_yaw_quantized_unique_total.load(memory_order_relaxed))},
+            {"yaw_moving_normals_total",static_cast<int64_t>(
+                contour_yaw_moving_normals_total.load(memory_order_relaxed))},
+            {"yaw_target_normals_total",static_cast<int64_t>(
+                contour_yaw_target_normals_total.load(memory_order_relaxed))},
+            {"yaw_normal_count_max",static_cast<int64_t>(
+                contour_yaw_normal_count_max.load(memory_order_relaxed))},
+            {"typed_arc_arc_normal_rejected",static_cast<int64_t>(
+                contour_typed_arc_arc_normal_rejected.load(memory_order_relaxed))},
+            {"typed_contact_relations_arc_line",static_cast<int64_t>(
+                contour_typed_match_arc_line.load(memory_order_relaxed))},
+            {"typed_contact_relations_line_arc",static_cast<int64_t>(
+                contour_typed_match_line_arc.load(memory_order_relaxed))},
+            {"typed_contact_relations_arc_arc",static_cast<int64_t>(
+                contour_typed_match_arc_arc.load(memory_order_relaxed))},
+            {"typed_contact_relations_circle_line",static_cast<int64_t>(
+                contour_typed_match_circle_line.load(memory_order_relaxed))},
+            {"typed_contact_relations_circle_arc",static_cast<int64_t>(
+                contour_typed_match_circle_arc.load(memory_order_relaxed))},
+            {"typed_contact_relations_circle_circle",static_cast<int64_t>(
+                contour_typed_match_circle_circle.load(memory_order_relaxed))},
+            {"typed_blocks_skipped_no_typed",static_cast<int64_t>(
+                contour_typed_blocks_skipped_no_typed.load(memory_order_relaxed))},
+            {"typed_contact_relations_examined",static_cast<int64_t>(
+                contour_typed_contact_relations_examined.load(memory_order_relaxed))},
+            {"typed_origin_bounds_rejected",static_cast<int64_t>(
+                contour_typed_origin_bounds_rejected.load(memory_order_relaxed))},
+            {"yaw_moving_directions_unique_total",static_cast<int64_t>(
+                contour_yaw_moving_directions_unique_total.load(memory_order_relaxed))},
+            {"yaw_target_directions_unique_total",static_cast<int64_t>(
+                contour_yaw_target_directions_unique_total.load(memory_order_relaxed))},
+            {"target_anchors_buried_filtered",static_cast<int64_t>(
+                contour_target_anchors_buried_filtered.load(memory_order_relaxed))},
+            {"typed_targets_buried_filtered",static_cast<int64_t>(
+                contour_typed_targets_buried_filtered.load(memory_order_relaxed))},
+            {"arc_tangent_sampling_used_for_candidates",false},
+            {"anchor_min_length_mm",contour_anchor_min_length_mm},
+            {"arc_candidate_min_length_mm",contour_arc_candidate_min_length_mm},
+            {"arc_candidate_min_radius_mm",contour_arc_candidate_min_radius_mm},
+            {"arc_tangent_samples",static_cast<int64_t>(contour_arc_tangent_samples)},
+            {"circle_tangent_samples",static_cast<int64_t>(contour_circle_tangent_samples)},
+            {"circle_contact_equations",contour_circle_contacts},
+            {"collision_geometry","original outer/holes"}
+        });
+    }
+
+    static bool convex_overlap(const Poly& a, const Poly& b) {
+        auto separated = [](const Poly& x, const Poly& y) {
+            for (size_t i=0; i<x.outer.size(); ++i) {
+                Vec2 delta=x.outer[(i+1)%x.outer.size()]-x.outer[i];
+                Vec2 axis=perp_left(delta)/len2(delta);
+                auto project=[&](const Poly& poly) {
+                    double lo=dot2(axis,poly.outer[0]), hi=lo;
+                    for (Vec2 p : poly.outer) {
+                        double value=dot2(axis,p);
+                        lo=min(lo,value); hi=max(hi,value);
+                    }
+                    return pair{lo,hi};
+                };
+                auto [lo_x,hi_x]=project(x);
+                auto [lo_y,hi_y]=project(y);
+                if (min(hi_x,hi_y)-max(lo_x,lo_y)<=geometric_epsilon) return true;
+            }
+            return false;
+        };
+        return !separated(a,b) && !separated(b,a);
+    }
+
+    static double shared_area(const Poly& a, const Poly& b) {
+        // Clip the moving base by each inward half-plane of the convex support.
+        vector<Vec2> cut=a.outer;
+        for (size_t i=0; i<b.outer.size() && !cut.empty(); ++i) {
+            Vec2 origin=b.outer[i], side=b.outer[(i+1)%b.outer.size()]-origin;
+            vector<Vec2> next;
+            Vec2 prev=cut.back();
+            double pv=cross2(side,prev-origin);
+            for (Vec2 here : cut) {
+                double hv=cross2(side,here-origin);
+                if ((pv<0)!=(hv<0)) next.push_back(prev+(here-prev)*(pv/(pv-hv)));
+                if (hv>=0) next.push_back(here);
+                prev=here; pv=hv;
+            }
+            cut=move(next);
+        }
+        return cut.size()<3 ? 0 : abs(signed_area(cut));
+    }
+
+    static bool touches_horizontal_plane(double z,double h,const Tile& placed) {
+        return abs(z-placed.top())<=geometric_epsilon || abs(z+h-placed.z)<=geometric_epsilon;
+    }
+
+    bool fits(const Tile& tile, const Layout& prior, bool require_horizontal_contact=false,
+              WorkerProfile* profile=nullptr,PlacementDiagnostics* diagnostics=nullptr) const {
+        ProfileScope fitting(profile,ProfilePhase::fit_bounds);
+        if (diagnostics) diagnostics->bump(PlacementRejectReason::FitCall);
+        if (tile.z < -geometric_epsilon || !height_ok(tile.top())) {
+            if (diagnostics) diagnostics->bump(PlacementRejectReason::FitHeight);
+            return false;
+        }
+        if (!fits_square_group(tile,prior)) {
+            if (diagnostics) diagnostics->bump(PlacementRejectReason::FitSquareGroup);
+            return false;
+        }
+        if (at_floor_only[tile.type] && abs(tile.z)>=geometric_epsilon) {
+            if (diagnostics) diagnostics->bump(PlacementRejectReason::FitFloorOnly);
+            return false;
+        }
+        if (tile.lo.x < -geometric_epsilon || tile.hi.x > width+geometric_epsilon ||
+            tile.lo.y < -geometric_epsilon || tile.hi.y > depth+geometric_epsilon) {
+            if (diagnostics) diagnostics->bump(PlacementRejectReason::FitBounds);
+            return false;
+        }
+        const bool enforce_horizontal_support=require_horizontal_contact && require_horizontal_support;
+        bool supported=(geometric_packing && !enforce_horizontal_support) || abs(tile.z)<geometric_epsilon;
+        bool saw_horizontal_contact=false;
+        bool saw_insufficient_support=false;
+        for (const auto& placed : prior) {
+            if (min(tile.hi.x,placed.hi.x)-max(tile.lo.x,placed.lo.x)<=geometric_epsilon ||
+                min(tile.hi.y,placed.hi.y)-max(tile.lo.y,placed.lo.y)<=geometric_epsilon) continue;
+            bool complex=general_outline[tile.type] || general_outline[placed.type];
+            if (min(tile.top(),placed.top())-max(tile.z,placed.z)>geometric_epsilon) {
+#ifdef PACKER_BENCH_CAPTURE_COLLISION_PAIR
+                PACKER_BENCH_CAPTURE_COLLISION_PAIR(tile,placed,complex);
+#endif
+                ProfileScope collision(profile,ProfilePhase::polygon_collision);
+                bool collision_found=false,need_exact=true;
+                if (complex && polynomial_collision) {
+                    if (auto proof=polynomial_collision_check(tile,placed); proof.has_value()) {
+                        collision_found=*proof;
+                        need_exact=false;
+                    }
+                }
+                if (need_exact)
+                    collision_found=complex ? sweep::overlap(tile.poly(),placed.poly()) :
+                                             convex_overlap(tile.poly(),placed.poly());
+                if (collision_found) {
+                    if (diagnostics) diagnostics->bump(PlacementRejectReason::FitCollision);
+                    return false;
+                }
+            }
+            const bool horizontal_contact=enforce_horizontal_support
+                ? touches_horizontal_plane(tile.z,tile.height,placed)
+                : tile.z>=placed.top()-geometric_epsilon && tile.z-placed.top()<=contact_tol+geometric_epsilon;
+            if (!supported && horizontal_contact) {
+                saw_horizontal_contact=true;
+                ProfileScope horizontal(profile,ProfilePhase::horizontal_overlap);
+                const double covered=complex ? sweep::shared_area(tile.poly(),placed.poly()) : shared_area(tile.poly(),placed.poly());
+                const bool enough=(!enforce_horizontal_support || covered>geometric_epsilon) &&
+                    covered+geometric_epsilon>=support_ratio*poly_area_abs(tile.poly());
+                if (enough) supported=true;
+                else saw_insufficient_support=true;
+            }
+        }
+        if (!supported) {
+            if (diagnostics) diagnostics->bump(saw_horizontal_contact ?
+                PlacementRejectReason::FitInsufficientSupport :
+                PlacementRejectReason::FitNoHorizontalContact);
+            return false;
+        }
+        if (diagnostics) diagnostics->bump(PlacementRejectReason::FitPass);
+        return true;
+    }
+
+    static bool opposite(const SideFace& a, const SideFace& b) {
+        return dot2(a.normal,b.normal) < 0 && abs(cross2(a.normal,b.normal)) < 1e-9;
+    }
+
+    double preferred_overlap(const Surface& target) const {
+        return target.wall ? wall_ratio : ratio;
+    }
+
+    bool usable_side_contact(double fraction, const Surface& target) const {
+        return fraction>0 && (rank_wide_contacts || fraction+geometric_epsilon>=preferred_overlap(target));
+    }
+
+    bool may_overlap_vertically(const Surface& target, double z, double height) const {
+        double overlap=min(z+height,target.top)-max(z,target.z);
+        return overlap>geometric_epsilon &&
+               (rank_wide_contacts || overlap+geometric_epsilon>=preferred_overlap(target)*height);
+    }
+
+    bool probe_point_is_blocked(Vec2 point,size_t owner,double z,double height,
+                                const Layout& prior) const {
+        for(size_t i=0;i<prior.size();++i) {
+            if(i==owner) continue;
+            const Tile& other=prior[i];
+            if(min(z+height,other.top())-max(z,other.z)<=geometric_epsilon) continue;
+            if(point_in_poly(point,other.poly(),1e-9)>0) return true;
+        }
+        return false;
+    }
+
+    bool target_point_is_exposed(Vec2 point,Vec2 outward,size_t owner,
+                                 double z,double height,const Layout& prior) const {
+        // Keep the surface if even a narrow free strip exists in front of it.
+        // All probes must be buried before we call the target inaccessible.
+        for(double distance : {0.02,0.1,0.25,0.6}) {
+            const Vec2 probe=point+outward*distance;
+            if(!probe_point_is_blocked(probe,owner,z,height,prior)) return true;
+        }
+        return false;
+    }
+
+    bool target_line_is_exposed(const Vec2& a,const Vec2& b,const Vec2& normal,
+                                size_t owner,double z,double height,const Layout& prior) const {
+        if(owner==numeric_limits<size_t>::max() || prior.empty()) return true;
+        const Vec2 edge=b-a;
+        for(double t : {0.0,0.2,0.4,0.5,0.6,0.8,1.0}) {
+            const Vec2 point=a+edge*t;
+            if(target_point_is_exposed(point,normal,owner,z,height,prior)) return true;
+        }
+        return false;
+    }
+
+    bool target_primitive_is_exposed(const ContactPrimitive& primitive,size_t owner,
+                                     double z,double height,const Layout& prior) const {
+        if(owner==numeric_limits<size_t>::max() || prior.empty()) return true;
+        return visit([&](const auto& contact) {
+            using T=decay_t<decltype(contact)>;
+            if constexpr(is_same_v<T,LineContact>) {
+                return target_line_is_exposed(contact.p0,contact.p1,contact.normal,
+                                              owner,z,height,prior);
+            } else if constexpr(is_same_v<T,ArcContact>) {
+                const int side=contact.side>=0?1:-1;
+                for(double t : {0.0,0.2,0.4,0.5,0.6,0.8,1.0}) {
+                    const double angle=contact.start_angle+contact.sweep*t;
+                    const Vec2 radial{cos(angle),sin(angle)};
+                    const Vec2 outward=radial*static_cast<double>(side);
+                    const Vec2 point=contact.center+radial*contact.radius;
+                    if(target_point_is_exposed(point,outward,owner,z,height,prior)) return true;
+                }
+                return false;
+            } else {
+                const int side=contact.side>=0?1:-1;
+                for(double angle : {0.0,0.25*PI,0.5*PI,0.75*PI,PI,1.25*PI,1.5*PI,1.75*PI}) {
+                    const Vec2 radial{cos(angle),sin(angle)};
+                    const Vec2 outward=radial*static_cast<double>(side);
+                    const Vec2 point=contact.center+radial*contact.radius;
+                    if(target_point_is_exposed(point,outward,owner,z,height,prior)) return true;
+                }
+                return false;
+            }
+        },primitive);
+    }
+
+    double side_overlap_fraction(const SideFace& moving, const Surface& target, Vec2 offset,
+                                 double z, double height, bool fitted=false) const {
+        Vec2 delta=moving.b-moving.a;
+        double length=len2(delta);
+        Vec2 tangent=delta/length;
+        Vec2 start=moving.a+offset;
+        double gap=abs(dot2(target.normal,start)-target.physical_wall_offset.value_or(target.offset));
+        if (gap>contact_tol+geometric_epsilon) return 0;
+        if (fitted) {
+            const double end_gap=abs(dot2(target.normal,moving.b+offset)-target.offset);
+            if (max(gap,end_gap)+moving.fit_error+target.fit_error>contact_tol+geometric_epsilon)
+                return 0;
+        }
+        double a=dot2(tangent,target.a-start), b=dot2(tangent,target.b-start);
+        double overlap=min(length,max(a,b))-max(0.0,min(a,b));
+        double side_height=min(z+height,target.top)-max(z,target.z);
+        if (overlap<=geometric_epsilon || side_height<=geometric_epsilon) return 0;
+        return overlap*side_height/(length*height);
+    }
+
+    using Interval=pair<double,double>;
+    struct Slide {
+        Vec2 offset, direction;
+        Interval range;
+    };
+
+    static bool clip(Interval& domain, double base, double rate, double lower, double upper) {
+        if (abs(rate)<geometric_epsilon) return base>=lower-geometric_epsilon && base<=upper+geometric_epsilon;
+        auto [lo,hi]=minmax({(lower-base)/rate,(upper-base)/rate});
+        domain.first=max(domain.first,lo);
+        domain.second=min(domain.second,hi);
+        return domain.first<=domain.second+geometric_epsilon;
+    }
+
+    bool clip_overlap(Interval& domain, const SideFace& side, const Surface& target,
+                      const Slide& slide, double z, double height) const {
+        double vertical=min(z+height,target.top)-max(z,target.z);
+        if (vertical<=geometric_epsilon) return false;
+        double length=len2(side.b-side.a);
+        double required=rank_wide_contacts ? 2*geometric_epsilon
+                                          : preferred_overlap(target)*height*length/vertical;
+        if (required>length+geometric_epsilon || required>len2(target.b-target.a)+geometric_epsilon) return false;
+        Vec2 tangent=(side.b-side.a)/length;
+        Vec2 start=side.a+slide.offset;
+        auto [lo,hi]=minmax({dot2(tangent,target.a-start),dot2(tangent,target.b-start)});
+        return clip(domain,0,dot2(tangent,slide.direction),lo+required-length,hi-required);
+    }
+
+    optional<Slide> contact_slide(const Poly& shape, const SideFace& side, const Surface& target,
+                                  double z, double height, size_t type) const {
+        double infinity=numeric_limits<double>::infinity();
+        Slide slide{side.normal*dot2(side.normal,target.a-side.a),
+                    (side.b-side.a)/len2(side.b-side.a),{-infinity,infinity}};
+        if (!clip_overlap(slide.range,side,target,slide,z,height)) return nullopt;
+        bool framed=(square.corner_guide || square.wall_band) && square.members[type];
+        const Vec2 low=framed ? square.origin : Vec2{0,0};
+        const Vec2 high=framed ? square.origin+Vec2{square.side,square.side} : Vec2{width,depth};
+        for (Vec2 q : shape.outer) {
+            Vec2 point=q+slide.offset;
+            if (!clip(slide.range,point.x,slide.direction.x,low.x,high.x) ||
+                !clip(slide.range,point.y,slide.direction.y,low.y,high.y)) return nullopt;
+        }
+        return slide;
+    }
+
+    static vector<Interval> collision_free_ranges(const Poly& shape, const Slide& slide,
+                                                  double z,double height,const Layout& prior) {
+        Vec2 lo{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()};
+        Vec2 hi{-lo.x,-lo.y};
+        for (Vec2 point : shape.outer) {
+            const Vec2 a=point+slide.offset+slide.direction*slide.range.first;
+            const Vec2 b=point+slide.offset+slide.direction*slide.range.second;
+            lo.x=min({lo.x,a.x,b.x}); lo.y=min({lo.y,a.y,b.y});
+            hi.x=max({hi.x,a.x,b.x}); hi.y=max({hi.y,a.y,b.y});
+        }
+        const Poly swept_bounds{{lo,{hi.x,lo.y},hi,{lo.x,hi.y}},{}};
+        vector<Interval> blocked;
+        for (const auto& placed : prior) {
+            if (min(z+height,placed.top())-max(z,placed.z)<=geometric_epsilon ||
+                !bbox_overlap2(swept_bounds,placed.poly(),0)) continue;
+            sweep::for_span_pairs(shape,placed.poly(),slide.direction,slide.offset,
+                [&](const sweep::Span& a,const sweep::Span& b,double) {
+                    const auto ban=sweep::forbidden(a,b);
+                    if (ban.first<slide.range.second && ban.second>slide.range.first)
+                        blocked.push_back(ban);
+                    return false;
+                });
+        }
+        vector<Interval> free;
+        auto [start,end]=slide.range;
+        for (auto [left,right] : sweep::merge(move(blocked),false)) {
+            if (right<=start) continue;
+            if (left>=end) break;
+            if (start<=left) free.emplace_back(start,left);
+            start=right;
+            if (start>end) return free;
+        }
+        free.emplace_back(start,end);
+        return free;
+    }
+
+    vector<Interval> legal_ranges(const Poly& shape,const Slide& slide,double z,double height,
+                                  const Layout& prior) const {
+        auto free=collision_free_ranges(shape,slide,z,height,prior);
+        if (!require_horizontal_support || z<=geometric_epsilon || free.empty()) return free;
+        vector<Interval> supported;
+        const double area=support_ratio*poly_area_abs(shape);
+        for (const auto& placed : prior) {
+            if (z<placed.top()-geometric_epsilon || z-placed.top()>contact_tol+geometric_epsilon ||
+                poly_area_abs(placed.poly())+geometric_epsilon<area) continue;
+            auto covered=sweep::covered_support(shape,placed.poly(),slide.direction,slide.offset,slide.range,area);
+            supported.insert(supported.end(),covered.begin(),covered.end());
+        }
+        auto support=sweep::merge(move(supported),true);
+        vector<Interval> result;
+        size_t i=0,j=0;
+        while (i<free.size() && j<support.size()) {
+            double left=max(free[i].first,support[j].first), right=min(free[i].second,support[j].second);
+            if (left<=right) result.emplace_back(left,right);
+            if (free[i].second<support[j].second) ++i;
+            else ++j;
+        }
+        return result;
+    }
+
+    vector<Tile> placements(const Layout& prior,uint64_t& match_count,
+                            chrono::steady_clock::time_point deadline=chrono::steady_clock::time_point::max(),
+                            bool* interrupted=nullptr,const atomic<bool>* canceled=nullptr,
+                            bool exact_only=false,PlacementCursor* cursor=nullptr,
+                            chrono::steady_clock::time_point slice_end=chrono::steady_clock::time_point::max(),
+                            CavityMemo* cavity_memo=nullptr,WorkerProfile* profile=nullptr,
+                            PlacementDiagnostics* diagnostics=nullptr) const {
+#ifdef PACKER_BENCH_CAPTURE_POLYNOMIAL_BRANCH
+        PACKER_BENCH_CAPTURE_POLYNOMIAL_BRANCH(prior);
+#endif
+        ProfileScope preparation(profile,ProfilePhase::preparation);
+        contour_placements_calls.fetch_add(1,memory_order_relaxed);
+        const bool use_fitted=fitted_contact_bands && !exact_only;
+        if (use_fitted && !cursor && fitted_contact_fallback_only) {
+            bool exact_interrupted=false;
+            auto exact=placements(prior,match_count,deadline,&exact_interrupted,canceled,true,nullptr,slice_end,
+                                  nullptr,profile,diagnostics);
+            if (exact_interrupted && interrupted) *interrupted=true;
+            if (!exact.empty() || exact_interrupted) return exact;
+        }
+        const bool retain=cursor && lazy_reuse_workspace;
+        PlacementWorkspace local;
+        if (retain && !cursor->workspace) cursor->workspace=make_shared<PlacementWorkspace>();
+        auto& workspace=retain ? *cursor->workspace : local;
+        auto& [remaining,targets,typed_targets,levels,projection_cache,solid_projections,yaw_list_for,yaw_list,
+               prepared_for,cached_yaw,visited_type,emitted]=workspace;
+        if (targets.empty()) {
+            for (const auto& part : input.parts) remaining.push_back(part.quantity);
+            targets=walls;
+            const size_t typed_uid_base=numeric_limits<size_t>::max()/2;
+            for (size_t prior_index=0;prior_index<prior.size();++prior_index) {
+                const auto& tile=prior[prior_index];
+                --remaining[tile.type];
+                auto sides=target_anchor_faces(tile,use_fitted);
+                for (const auto& side : sides)
+                    targets.push_back({side,tile.z,tile.top(),false,std::nullopt,prior_index});
+                if (use_contour_features) {
+                    for (auto& contact : target_contact_primitives(tile)) {
+                        if (holds_alternative<LineContact>(contact)) continue;
+                        auto bounds=contact_primitive_bounds(contact);
+                        typed_targets.push_back({move(contact),tile.z,tile.top(),
+                                                 typed_uid_base+typed_targets.size(),
+                                                 bounds.first,bounds.second,prior_index});
+                    }
+                }
+                if (layered) levels.push_back(tile.top());
+            }
+            sort(levels.begin(),levels.end());
+            levels.erase(unique(levels.begin(),levels.end()),levels.end());
+            if (rectangular_cavity_filter) solid_projections.resize(prior.size());
+        }
+        int phase=3;
+        for (size_t type=0; type<remaining.size(); ++type)
+            if (remaining[type]) phase=min(phase,input.parts[type].phase);
+        vector<Tile> candidates;
+        if (cursor && cursor->finished) return candidates;
+        const auto from=cursor && cursor->positioned ? optional(cursor->after) : nullopt;
+        const bool single_type=cursor && cursor->single_type;
+        const size_t first_slot=cursor && (cursor->at_type_start || single_type)
+            ? cursor->after[0] : (from ? (*from)[0] : 0);
+        const size_t past_slot=single_type ? first_slot+1 : shapes.size();
+        bool paused=false, slice_progress=false;
+        if (cursor) {
+            cursor->started=true;
+            cursor->at_type_start=false;
+        }
+        const bool cavity_first=geometric_packing && rectangular_cavity_filter;
+        if (cavity_first && cavity_memo) {
+            ProfileScope cache(profile,ProfilePhase::cavity_prefix_cache);
+            cavity_memo->bind(prior);
+        }
+        const bool reuse_empty_yaws=cavity_first && cavity_memo && rank_wide_contacts && !allow_endpoint_anchor;
+        if (reuse_empty_yaws) cavity_memo->limit_empty_cache();
+        auto projections_for=[&](double z,double h) -> const cavity_filter::ActiveProjections& {
+            ProfileScope cache(profile,ProfilePhase::cavity_projection_cache);
+            auto [cached,added]=projection_cache.try_emplace(pair{z,h});
+            auto& [blockers,supports,horizontal]=cached->second;
+            if (added) {
+                ProfileScope classify(profile,ProfilePhase::cavity_layer_decisions);
+                for (size_t i=0;i<prior.size();++i) {
+                    const Tile& p=prior[i];
+                    if (min(z+h,p.top())-max(z,p.z)>geometric_epsilon)
+                        blockers.push_back(i);
+                    if (z>=p.top()-geometric_epsilon && z-p.top()<=contact_tol+geometric_epsilon)
+                        supports.push_back(i);
+                    if (nominal_three_contacts && touches_horizontal_plane(z,h,p))
+                        horizontal.push_back(i);
+                }
+            }
+            return cached->second;
+        };
+        auto solid_for=[&](size_t i) -> const vector<cavity_filter::Window>& {
+            auto& cover=solid_projections[i];
+            if (!cover) {
+                ProfileScope rectangles(profile,ProfilePhase::cavity_fixed_cover);
+                cover=cavity_filter::inner_rectangles(prior[i].poly(),{prior[i].lo,prior[i].hi});
+            }
+            return *cover;
+        };
+        auto screen_for=[&](double z,double h,cavity_filter::Window footprint,bool axis_aligned) {
+            ProfileScope build(profile,ProfilePhase::cavity_screen_build);
+            using cavity_filter::Window;
+            const auto& projections=projections_for(z,h);
+            const auto difference=[&](Window space,double padding) {
+                return Window{space.lo-footprint.hi,space.hi-footprint.lo}.padded(padding);
+            };
+            cavity_filter::Screen screen;
+            screen.box=Window{Vec2{}-footprint.lo,Vec2{width,depth}-footprint.hi}
+                .padded(cavity_filter::margin);
+            screen.floor=geometric_packing || abs(z)<geometric_epsilon;
+            for (size_t i : projections.supporting)
+                screen.support.push_back(difference({prior[i].lo,prior[i].hi},cavity_filter::margin));
+            if (axis_aligned) for (size_t i : projections.blocking) {
+                for (Window cell : solid_for(i)) {
+                    Window blocked=difference(cell,-cavity_filter::margin);
+                    if (!blocked.intersect(screen.box).empty()) screen.forbidden.push_back(blocked);
+                }
+            }
+            return screen;
+        };
+        auto moving_cover_for=[&](size_t type,size_t fi,double c,double s,const Poly& moving,
+                                  cavity_filter::Window footprint,vector<cavity_filter::Window>& uncached)
+                                  -> const vector<cavity_filter::Window>& {
+            auto calculate_moving_cover=[&] {
+                ProfileScope rectangles(profile,ProfilePhase::cavity_moving_cover);
+#ifdef PACKER_BENCH_CAPTURE_MOVING_COVER
+                PACKER_BENCH_CAPTURE_MOVING_COVER(shapes[type][fi].poly,moving,footprint,c,s);
+#endif
+                if (local_rect_cover) return cavity_filter::rotate_cover(shapes[type][fi].local_cover,c,s);
+                return cavity_filter::inner_rectangles(moving,footprint);
+            };
+            if (cavity_memo) return cavity_memo->moving_cover(type,fi,c,s,calculate_moving_cover,profile);
+            uncached=calculate_moving_cover();
+            return uncached;
+        };
+        auto free_translations=[&](size_t type,size_t fi,double z,double c,double s,
+                                   const Poly& moving,cavity_filter::Window footprint) {
+            ProfileScope cavity_screen(profile,ProfilePhase::cavity);
+            using namespace cavity_filter;
+            const auto& blockers=projections_for(z,shapes[type][fi].height).blocking;
+            FreeTranslations area(Window{Vec2{}-footprint.lo,Vec2{width,depth}-footprint.hi}.padded(margin));
+            if (blockers.empty()) return area;
+            vector<Window> uncached;
+            auto exclude=[&](size_t i,const vector<Window>& moving_cover) {
+                const auto& fixed_cover=solid_for(i);
+                ProfileScope subtract(profile,ProfilePhase::cavity_subtraction);
+                area.exclude(fixed_cover,moving_cover);
+            };
+            const CavityMemo::Pose pose{type,fi,z,c,s};
+            const bool last_blocks=cavity_memo && blockers.back()+1==prior.size();
+            bool reused=false;
+            if (cavity_memo) {
+                ProfileScope cache(profile,ProfilePhase::cavity_prefix_cache);
+                if (auto hit=cavity_memo->domains.find(pose); hit!=cavity_memo->domains.end()) {
+                    ++cavity_memo->stats.prefix_hits;
+                    area=hit->second;
+                    reused=true;
+                }
+            }
+            if (reused) {
+                if (last_blocks && !area.empty()) exclude(blockers.back(),moving_cover_for(type,fi,c,s,moving,footprint,uncached));
+                return area;
+            }
+            const auto& moving_cover=moving_cover_for(type,fi,c,s,moving,footprint,uncached);
+            const size_t prefix_count=blockers.size()-last_blocks;
+            for (size_t i=0;i<prefix_count && !area.empty();++i)
+                exclude(blockers[i],moving_cover);
+            // The last piece can only remove space from the shared prefix.
+            if (cavity_memo) {
+                ProfileScope cache(profile,ProfilePhase::cavity_prefix_cache);
+                if (cavity_memo->domains.size()<4096) cavity_memo->domains.emplace(pose,area);
+            }
+            if (last_blocks && !area.empty()) exclude(blockers.back(),moving_cover);
+            return area;
+        };
+        auto constraint_translations=[&](size_t type,size_t fi,double z,double c,double s,const Poly& moving,
+                                         cavity_filter::Window footprint,const vector<cavity_filter::Window>* supports) {
+            using namespace cavity_filter;
+            ProfileScope construction(profile,ProfilePhase::cavity_constraint_build);
+            ConstraintTranslations domain(Window{Vec2{}-footprint.lo,Vec2{width,depth}-footprint.hi}.padded(margin),supports);
+            const auto& blockers=projections_for(z,shapes[type][fi].height).blocking;
+            if (domain.empty() || blockers.empty()) return domain;
+            vector<Window> uncached;
+            const auto& moving_cover=moving_cover_for(type,fi,c,s,moving,footprint,uncached);
+            for (size_t item : blockers) {
+                domain.exclude(solid_for(item),moving_cover);
+                if (domain.empty()) break;
+            }
+            return domain;
+        };
+        auto horizontal_windows=[&](double z,double height,const Poly& moving,cavity_filter::Window footprint) {
+            ProfileScope horizontal(profile,ProfilePhase::cavity_horizontal_windows);
+            using namespace cavity_filter;
+            const auto& supports=projections_for(z,height).horizontal;
+            vector<Window> windows;
+            windows.reserve(supports.size());
+            size_t vertices=moving.outer.size();
+            for (const auto& hole : moving.holes) vertices+=hole.size();
+            const double x=max({width,abs(footprint.lo.x),abs(footprint.hi.x)});
+            const double y=max({depth,abs(footprint.lo.y),abs(footprint.hi.y)});
+            const double slack=geometric_epsilon+16*numeric_limits<double>::epsilon()*x*y*vertices;
+            const double required=max(0.,support_ratio*poly_area_abs(moving)-slack);
+            for (size_t i : supports) {
+                const auto& placed=prior[i];
+                if (auto window=horizontal_support_window({placed.lo,placed.hi},footprint,required))
+                    windows.push_back(*window);
+            }
+            return windows;
+        };
+        auto stop=[&](bool can_yield=false) {
+            if (cursor && lazy_batch && candidates.size()>=lazy_batch) {
+                paused=true;
+                return true;
+            }
+            const auto now=chrono::steady_clock::now();
+            if ((!canceled || !canceled->load(memory_order_relaxed)) && now<deadline &&
+                !(can_yield && slice_progress && now>=slice_end))
+                return false;
+            if (interrupted) *interrupted=true;
+            paused=true;
+            return true;
+        };
+        auto generate_phase=[&](int current_phase) {
+        for (size_t slot=first_slot; slot<past_slot; ++slot) {
+            if (batch_by_part && cursor && !candidates.empty()) {
+                cursor->after={slot,0,0,0,0,0};
+                cursor->positioned=false;
+                cursor->at_type_start=true;
+                paused=true;
+                return;
+            }
+            const size_t type=cursor || geometric_packing ? lazy_type_order[slot] : slot;
+            if (probe_target_type && type!=*probe_target_type) continue;
+            if (!remaining[type] || (current_phase>=0 && input.parts[type].phase!=current_phase)) continue;
+            if (diagnostics) diagnostics->ensure_forms(shapes[type].size());
+            if (retain && visited_type!=type) {
+                visited_type=type;
+                emitted.clear();
+            }
+            const bool filter=rectangular_cavity_filter && min_contact_faces==3 &&
+                !allow_endpoint_anchor && square.side==0 &&
+                input.parts[type].versions.front().shape.kind==ShapeDef::Kind::Box;
+            map<vector<int64_t>,size_t> attempted;
+            const bool same_slot=from && slot==(*from)[0];
+            for (size_t fi=same_slot ? (*from)[1] : 0; fi<shapes[type].size(); ++fi) {
+                if (diagnostics) diagnostics->set_form(fi);
+                const auto& form=shapes[type][fi];
+                vector<double> clearance_levels;
+                if (geometric_packing) {
+                    clearance_levels=levels;
+                    for (const auto& tile : prior) {
+                        const double below=tile.z-form.height;
+                        if (below>=0 && height_ok(below+form.height)) clearance_levels.push_back(below);
+                        if (critical_z_alignments) {
+                            if (tile.z>=0 && height_ok(tile.z+form.height)) clearance_levels.push_back(tile.z);
+                            const double top_aligned=tile.top()-form.height;
+                            if (top_aligned>=0 && height_ok(top_aligned+form.height)) clearance_levels.push_back(top_aligned);
+                        }
+                    }
+                    sort(clearance_levels.begin(),clearance_levels.end());
+                    clearance_levels.erase(unique(clearance_levels.begin(),clearance_levels.end()),clearance_levels.end());
+                }
+                const auto& allowed_levels=geometric_packing ? clearance_levels : levels;
+                for (size_t zi=same_slot && fi==(*from)[1] ? (*from)[2] : 0; zi<allowed_levels.size(); ++zi) {
+                if (stop()) return;
+                const double z=allowed_levels[zi];
+                const bool same_level=same_slot && fi==(*from)[1] && zi==(*from)[2];
+                if ((at_floor_only[type] && z!=0) || !height_ok(z+form.height)) continue;
+                const bool needs_horizontal=nominal_three_contacts &&
+                    !probe_ignore_horizontal_support && abs(z)>=geometric_epsilon;
+                vector<const Surface*> anchors;
+                for (const auto& target : targets) {
+                    if (!may_overlap_vertically(target,z,form.height)) continue;
+                    if (target.owner!=numeric_limits<size_t>::max() &&
+                        !target_line_is_exposed(target.a,target.b,target.normal,target.owner,
+                                                z,form.height,prior)) {
+                        contour_target_anchors_buried_filtered.fetch_add(1,memory_order_relaxed);
+                        continue;
+                    }
+                    anchors.push_back(&target);
+                }
+                optional<size_t> slice;
+                bool slice_ready=false;
+                auto yaw_key_for=[&](double c,double s,bool plain) -> optional<CavityMemo::Yaw> {
+                    if (!reuse_empty_yaws) return nullopt;
+                    if (!slice_ready) {
+                        // With wide-contact ranking, vertical overlap changes
+                        // scores. Feasibility depends on each piece's role.
+                        CavityMemo::Slice environment;
+                        for (size_t wall=0;wall<walls.size();++wall)
+                            if (may_overlap_vertically(walls[wall],z,form.height)) environment.first|=1U<<wall;
+                        if (nominal_three_contacts && !needs_horizontal) environment.first|=1U<<walls.size();
+                        for (const auto& piece : prior) {
+                            const double overlap=min(z+form.height,piece.top())-max(z,piece.z);
+                            const unsigned side_contact=overlap>geometric_epsilon ? 1U : 0U;
+                            const unsigned box_alignment=!nominal_three_contacts && overlap>=-geometric_epsilon ? 2U : 0U;
+                            const unsigned horizontal=needs_horizontal && touches_horizontal_plane(z,form.height,piece) ? 4U : 0U;
+                            if (const unsigned roles=side_contact|box_alignment|horizontal)
+                                environment.second.emplace_back(piece.geometry,roles);
+                        }
+                        slice=cavity_memo->slice_id(move(environment));
+                        slice_ready=true;
+                    }
+                    if (!slice) return nullopt;
+                    return CavityMemo::Yaw{*slice,type,fi,c,s,plain};
+                };
+                // The two interior sides of the specified group envelope guide
+                // only its own tiles. They are not physical walls or supports.
+                const double side=square.side;
+                const double x0=square.origin.x,y0=square.origin.y;
+                const double x1=x0+side,y1=y0+side;
+                const array<Surface,4> wall_band{{
+                    {{{1,0},{x0,0},{x0,depth},x0},0,input.boxH,true,0},
+                    {{{-1,0},{x1,depth},{x1,0},-x1},0,input.boxH,true,-width},
+                    {{{0,1},{width,y0},{0,y0},y0},0,input.boxH,true,0},
+                    {{{0,-1},{0,y1},{width,y1},-y1},0,input.boxH,true,-depth}
+                }};
+                if (square.wall_band && square.members[type]) {
+                    anchors.clear();
+                    for (const auto& anchor : wall_band) {
+                        double gap=abs(anchor.offset-anchor.physical_wall_offset.value());
+                        if (gap<=contact_tol+geometric_epsilon && may_overlap_vertically(anchor,z,form.height))
+                            anchors.push_back(&anchor);
+                    }
+                    for (const auto& target : targets) {
+                        if (target.wall) continue;
+                        if (!may_overlap_vertically(target,z,form.height)) continue;
+                        if (target.owner!=numeric_limits<size_t>::max() &&
+                            !target_line_is_exposed(target.a,target.b,target.normal,target.owner,
+                                                    z,form.height,prior)) {
+                            contour_target_anchors_buried_filtered.fetch_add(1,memory_order_relaxed);
+                            continue;
+                        }
+                        anchors.push_back(&target);
+                    }
+                }
+                const array<Surface,2> guides{{
+                    {{{-1,0},{side,side},{side,0},-side},z,z+form.height,false},
+                    {{{0,-1},{0,side},{side,side},-side},z,z+form.height,false}
+                }};
+                if (square.corner_guide && square.members[type])
+                    for (const auto& guide : guides) anchors.push_back(&guide);
+                vector<Surface> wall_support_alignments;
+                if (min_contact_faces==2 && !square.members[type] && z>geometric_epsilon) {
+                    for (const auto& wall : walls) {
+                        if (!may_overlap_vertically(wall,z,form.height)) continue;
+                        set<int64_t> seen_gaps;
+                        for (const auto& stand : prior) {
+                            if (abs(stand.top()-z)>geometric_epsilon) continue;
+                            for (Vec2 q : stand.poly().outer) {
+                                double gap=dot2(wall.normal,q)-wall.offset;
+                                if (gap<=geometric_epsilon || gap>contact_tol+geometric_epsilon ||
+                                    !seen_gaps.insert(mm2um(gap)).second) continue;
+                                Vec2 delta=wall.normal*gap;
+                                wall_support_alignments.push_back({
+                                    {wall.normal,wall.a+delta,wall.b+delta,wall.offset+gap},
+                                    wall.z,wall.top,true,wall.offset
+                                });
+                            }
+                        }
+                    }
+                    for (const auto& wall : wall_support_alignments) anchors.push_back(&wall);
+                }
+                vector<const WorldTypedContact*> accessible_typed_targets;
+                for (const auto& target : typed_targets) {
+                    if (min(z+form.height,target.top)-max(z,target.z)<=geometric_epsilon) continue;
+                    if (target.owner!=numeric_limits<size_t>::max() &&
+                        !target_primitive_is_exposed(target.primitive,target.owner,
+                                                     z,form.height,prior)) {
+                        contour_typed_targets_buried_filtered.fetch_add(1,memory_order_relaxed);
+                        continue;
+                    }
+                    accessible_typed_targets.push_back(&target);
+                }
+                auto target_line_equation=[&](const Surface& target) {
+                    Vec2 normal=target.normal;
+                    const double length=len2(normal);
+                    if(length<=geometric_epsilon) return pair<Vec2,double>{{0,0},0};
+                    normal=normal/length;
+                    return pair<Vec2,double>{normal,
+                        target.physical_wall_offset.value_or(target.offset)};
+                };
+                struct GroupedTargetLine {
+                    Vec2 normal{};
+                    double distance=0;
+                    vector<pair<Vec2,Vec2>> segments;
+                    size_t uid=0;
+                    Vec2 lo{1e300,1e300},hi{-1e300,-1e300};
+                    double tangent_lo=1e300,tangent_hi=-1e300;
+                };
+                vector<GroupedTargetLine> grouped_target_lines;
+                if (use_contour_features) {
+                    map<tuple<int64_t,int64_t,int64_t>,size_t> groups;
+                    auto quantize_mm=[](double value) {
+                        return static_cast<int64_t>(llround(value*1e6));
+                    };
+                    const size_t group_uid_base=numeric_limits<size_t>::max()/4;
+                    for (const Surface* target : anchors) {
+                        if (!target || len2(target->b-target->a)<=geometric_epsilon) continue;
+                        auto [normal,distance]=target_line_equation(*target);
+                        if (len2(normal)<=geometric_epsilon) continue;
+                        const auto key=tuple{quantize_mm(normal.x),quantize_mm(normal.y),
+                                             quantize_mm(distance)};
+                        auto [it,inserted]=groups.try_emplace(key,grouped_target_lines.size());
+                        if (inserted) {
+                            GroupedTargetLine group;
+                            group.normal=normal;
+                            group.distance=distance;
+                            group.uid=group_uid_base+grouped_target_lines.size();
+                            grouped_target_lines.push_back(move(group));
+                        }
+                        auto& group=grouped_target_lines[it->second];
+                        group.segments.emplace_back(target->a,target->b);
+                        group.lo.x=min({group.lo.x,target->a.x,target->b.x});
+                        group.lo.y=min({group.lo.y,target->a.y,target->b.y});
+                        group.hi.x=max({group.hi.x,target->a.x,target->b.x});
+                        group.hi.y=max({group.hi.y,target->a.y,target->b.y});
+                        const Vec2 tangent=perp_left(normal);
+                        group.tangent_lo=min({group.tangent_lo,dot2(tangent,target->a),
+                                              dot2(tangent,target->b)});
+                        group.tangent_hi=max({group.tangent_hi,dot2(tangent,target->a),
+                                              dot2(tangent,target->b)});
+                    }
+                }
+                const auto base_sides=use_contour_features
+                    ? feature_anchor_faces(form,use_fitted)
+                    : (use_fitted ? form.fitted : anchor_faces(form.poly));
+                const auto moving_contacts=use_contour_features
+                    ? feature_contact_primitives(form) : shared_ptr<const FeatureContactSet>{};
+                const bool has_typed_moving_contacts=moving_contacts &&
+                    (moving_contacts->arc_count>0 || moving_contacts->circle_count>0);
+                const ContourFeature* moving_circle=whole_circle_feature(form);
+                const array level_key{slot,fi,zi};
+                if (yaw_list_for!=level_key) {
+                    yaw_list_for=level_key;
+                    yaw_list.clear();
+                    set<pair<int64_t,int64_t>> distinct;
+                    size_t raw_normal_pairs=0;
+                    auto add_yaw_from_normals=[&](Vec2 moving,Vec2 target) {
+                        const double ml=len2(moving),tl=len2(target);
+                        if(ml<=geometric_epsilon||tl<=geometric_epsilon) return;
+                        moving=moving/ml; target=target/tl;
+                        const double c=-dot2(moving,target),s=-cross2(moving,target);
+                        ++raw_normal_pairs;
+                        const bool fresh=distinct.emplace(mm2um(c),mm2um(s)).second;
+                        if(fresh) yaw_list.emplace_back(c,s);
+                    };
+                    if (moving_circle) {
+                        // A full circle is rotationally symmetric.  Run its
+                        // exact center-contact equations once; typed line/arc
+                        // tangency equations replace the old tangent-face list.
+                        yaw_list.emplace_back(1.0,0.0);
+                    } else {
+                        if (geometric_packing && !nominal_three_contacts) for (const auto direction : array<pair<double,double>,4>{
+                            pair{1.,0.},pair{0.,1.},pair{-1.,0.},pair{0.,-1.}}) {
+                            distinct.emplace(mm2um(direction.first),mm2um(direction.second));
+                            yaw_list.push_back(direction);
+                        }
+                        vector<Vec2> moving_yaw_normals;
+                        moving_yaw_normals.reserve(base_sides.size()+16);
+                        for (const auto& moving : base_sides) moving_yaw_normals.push_back(moving.normal);
+                        if (moving_contacts) for (const auto& contact : moving_contacts->primitives) {
+                            if (const auto* arc=std::get_if<ArcContact>(&contact)) {
+                                for (double t : {0.0,0.5,1.0}) {
+                                    const double angle=arc->start_angle+arc->sweep*t;
+                                    moving_yaw_normals.push_back(
+                                        Vec2{cos(angle),sin(angle)}*static_cast<double>(arc->side));
+                                }
+                            }
+                        }
+                        vector<Vec2> target_yaw_normals;
+                        target_yaw_normals.reserve(anchors.size()+typed_targets.size()*3);
+                        for (const auto* target : anchors) target_yaw_normals.push_back(target->normal);
+                        for (const auto* target_ptr : accessible_typed_targets) {
+                            const auto& target=*target_ptr;
+                            if (const auto* arc=std::get_if<ArcContact>(&target.primitive)) {
+                                for (double t : {0.0,0.5,1.0}) {
+                                    const double angle=arc->start_angle+arc->sweep*t;
+                                    target_yaw_normals.push_back(
+                                        Vec2{cos(angle),sin(angle)}*static_cast<double>(arc->side));
+                                }
+                            }
+                        }
+                        contour_yaw_moving_normals_total.fetch_add(moving_yaw_normals.size(),
+                                                                    memory_order_relaxed);
+                        contour_yaw_target_normals_total.fetch_add(target_yaw_normals.size(),
+                                                                    memory_order_relaxed);
+                        {
+                            auto unique_dirs=[](const vector<Vec2>& normals) {
+                                set<pair<int64_t,int64_t>> unique;
+                                for(Vec2 normal : normals) {
+                                    const double length=len2(normal);
+                                    if(length<=geometric_epsilon) continue;
+                                    normal=normal/length;
+                                    unique.emplace(llround(normal.x*1e3),llround(normal.y*1e3));
+                                }
+                                return unique.size();
+                            };
+                            contour_yaw_moving_directions_unique_total.fetch_add(
+                                unique_dirs(moving_yaw_normals),memory_order_relaxed);
+                            contour_yaw_target_directions_unique_total.fetch_add(
+                                unique_dirs(target_yaw_normals),memory_order_relaxed);
+                        }
+                        const size_t normal_count=max(moving_yaw_normals.size(),target_yaw_normals.size());
+                        uint64_t previous_normal_max=contour_yaw_normal_count_max.load(memory_order_relaxed);
+                        while(previous_normal_max<normal_count &&
+                              !contour_yaw_normal_count_max.compare_exchange_weak(previous_normal_max,
+                                  normal_count,memory_order_relaxed)) {}
+                        for (const Vec2& moving : moving_yaw_normals)
+                            for (const Vec2& target : target_yaw_normals)
+                                add_yaw_from_normals(moving,target);
+                        if (yaw_list.empty()) yaw_list.emplace_back(1.0,0.0);
+                    }
+                    contour_yaw_lists_built.fetch_add(1,memory_order_relaxed);
+                    contour_yaw_entries_total.fetch_add(yaw_list.size(),memory_order_relaxed);
+                    contour_yaw_normal_pairs_raw.fetch_add(raw_normal_pairs,memory_order_relaxed);
+                    contour_yaw_quantized_unique_total.fetch_add(distinct.size(),memory_order_relaxed);
+                    if(!moving_circle) {
+                        // Filled below for this branch only on the next lines;
+                        // recorded here to keep cache-build counters together.
+                    }
+                    uint64_t previous_max=contour_yaw_entries_max.load(memory_order_relaxed);
+                    while(previous_max<yaw_list.size() &&
+                          !contour_yaw_entries_max.compare_exchange_weak(previous_max,yaw_list.size(),
+                                                                        memory_order_relaxed)) {}
+                }
+                for (size_t yaw=same_level ? (*from)[3] : 0; yaw<yaw_list.size(); ++yaw) {
+                    ProfileScope orientation(profile,ProfilePhase::orientation);
+                    if (diagnostics) diagnostics->bump(PlacementRejectReason::YawConsidered);
+                    if (use_contour_features) contour_yaw_candidates.fetch_add(1,memory_order_relaxed);
+                    const bool same_yaw=same_level && yaw==(*from)[3];
+                    // A pair is always i<j. (0,0) marks the start of the yaw.
+                    const bool resume_pairs=same_yaw && ((*from)[4] || (*from)[5]);
+                    if (single_type && !same_yaw) {
+                        cursor->after={slot,fi,zi,yaw,0,0};
+                        cursor->positioned=true;
+                    }
+                    if (stop(true)) return;
+                    const array yaw_key{slot,fi,zi,yaw};
+                    const auto [c,s]=yaw_list[yaw];
+                    optional<CavityMemo::Yaw> empty_key;
+                    bool known_empty=false;
+                    if (reuse_empty_yaws) {
+                        ProfileScope cache(profile,ProfilePhase::empty_cache);
+                        empty_key=yaw_key_for(c,s,!nominal_three_contacts && yaw<4);
+                        known_empty=empty_key && cavity_memo->empty_yaws.contains(*empty_key);
+                    }
+                    if (known_empty) {
+                        ++cavity_memo->stats.equivalent_empty_yaws;
+                        if (diagnostics) diagnostics->bump(PlacementRejectReason::YawKnownEmpty);
+                        slice_progress=true;
+                        continue;
+                    }
+                    auto remember_empty=[&] {
+                        if (empty_key && cavity_memo->empty_yaws.size()<65536) {
+                            ProfileScope cache(profile,ProfilePhase::empty_cache);
+                            cavity_memo->empty_yaws.insert(*empty_key);
+                        }
+                    };
+                    if (prepared_for!=yaw_key) {
+                        prepared_for=yaw_key;
+                        auto& [rotated,sides,matches,translation_lo,translation_hi,screen,cavity,constraints,pair_index,origins]=cached_yaw.emplace();
+                        rotated=rotate(form.poly,c,s);
+                        if (use_fitted || filter || geometric_packing) {
+                            Vec2 lo=rotated.outer.front(), hi=lo;
+                            for (Vec2 q : rotated.outer) {
+                                lo.x=min(lo.x,q.x); lo.y=min(lo.y,q.y);
+                                hi.x=max(hi.x,q.x); hi.y=max(hi.y,q.y);
+                            }
+                            translation_lo={-lo.x,-lo.y};
+                            translation_hi={width-hi.x,depth-hi.y};
+                            if (translation_lo.x>translation_hi.x+geometric_epsilon ||
+                                translation_lo.y>translation_hi.y+geometric_epsilon) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::YawTranslationNoFit);
+                                cached_yaw.reset();
+                                slice_progress=true;
+                                continue;
+                            }
+                            if (cavity_first) {
+                                vector<cavity_filter::Window> supports;
+                                if (needs_horizontal) supports=horizontal_windows(z,form.height,rotated,{lo,hi});
+                                bool horizontal_empty=needs_horizontal && supports.empty();
+                                if (!horizontal_empty && cavity_constraints) {
+                                    constraints=constraint_translations(type,fi,z,c,s,rotated,{lo,hi},needs_horizontal ? &supports : nullptr);
+                                } else if (!horizontal_empty) {
+                                    cavity=free_translations(type,fi,z,c,s,rotated,{lo,hi});
+                                    if (needs_horizontal && !cavity->empty()) {
+                                        ProfileScope horizontal(profile,ProfilePhase::cavity_horizontal_restriction);
+                                        cavity->restrict_to(supports);
+                                        horizontal_empty=cavity->empty();
+                                    }
+                                }
+                                if (cavity_memo) ++cavity_memo->stats.yaws;
+                                if (horizontal_empty || (constraints ? constraints->empty() : cavity->empty())) {
+                                    if (diagnostics) diagnostics->bump(horizontal_empty ?
+                                        PlacementRejectReason::YawHorizontalSupportEmpty :
+                                        PlacementRejectReason::YawCavityEmpty);
+                                    if (cavity_memo) {
+                                        ++cavity_memo->stats.rejected_yaws;
+                                        cavity_memo->stats.rejected_horizontal_yaws+=horizontal_empty;
+                                    }
+                                    remember_empty();
+                                    cached_yaw.reset();
+                                    slice_progress=true;
+                                    continue;
+                                }
+                            }
+                            if (filter)
+                                screen=screen_for(z,form.height,{lo,hi},abs(c)<1e-10 || abs(s)<1e-10);
+                        }
+                        ProfileScope index(profile,ProfilePhase::contact_index);
+                        sides=base_sides;
+                        auto turn=[&](Vec2 q) { return Vec2{c*q.x-s*q.y,s*q.x+c*q.y}; };
+                        for (auto& side : sides) {
+                            side.a=turn(side.a);
+                            side.b=turn(side.b);
+                            side.normal=turn(side.normal);
+                            side.offset=dot2(side.normal,side.a);
+                        }
+                        for (size_t i=0; i<sides.size(); ++i) for (size_t j=0; j<anchors.size(); ++j) {
+                            const auto& anchor=*anchors[j];
+                            const bool direction=use_fitted ?
+                                contact_bands::directions_match(sides[i],anchor) : opposite(sides[i],anchor);
+                            if (!direction || (!rank_wide_contacts &&
+                                len2(anchor.b-anchor.a)+geometric_epsilon <
+                                  preferred_overlap(anchor)*len2(sides[i].b-sides[i].a))) continue;
+                            cavity_filter::Window window{};
+                            if (screen || cavity || constraints)
+                                window=cavity_filter::translation_window(sides[i],anchor,
+                                    anchor.physical_wall_offset.value_or(anchor.offset),contact_tol);
+                            if (screen) {
+                                ProfileScope check(profile,ProfilePhase::cavity_screen_checks);
+                                window=window.intersect(screen->box);
+                                if (!screen->possible(window)) {
+                                    if (diagnostics) diagnostics->bump(PlacementRejectReason::MatchScreenReject);
+                                    continue;
+                                }
+                            }
+                            // Keep the legacy match indices for saved cursors.
+                            uint64_t membership=0;
+                            if (cavity || constraints) {
+                                ProfileScope check(profile,ProfilePhase::cavity_cell_membership);
+                                membership=constraints ? constraints->intersecting_cells(window) : cavity->intersecting_cells(window);
+                            }
+                            matches.push_back({i,j,window,membership});
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::AnchorMatch);
+                        }
+                        if ((cavity || constraints) && matches.size()>1)
+                            pair_index.emplace(matches.size(),[&](size_t i) { return matches[i].cavity_cells; });
+                    }
+                    if (!cached_yaw) {
+                        if (diagnostics) diagnostics->bump(PlacementRejectReason::YawCacheEmpty);
+                        slice_progress=true;
+                        continue;
+                    }
+                    ProfileScope pairs(profile,ProfilePhase::contact_pairs);
+                    auto& [rotated,sides,matches,translation_lo,translation_hi,screen,cavity,constraints,pair_index,origins]=*cached_yaw;
+                    constexpr size_t rejected=numeric_limits<size_t>::max();
+                    map<pair<double,double>,size_t> tried_origins;
+                    bool feasible_origin=false;
+                    auto add_pose = [&](Vec2 origin,optional<double> third_gap,int preferred,double side_score) {
+                        ProfileScope pose(profile,ProfilePhase::pose_validation);
+                        if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseAttempt);
+                        auto reuse = [&](size_t index) {
+                            if (index==rejected) return false;
+                            feasible_origin=true;
+                            auto& previous=candidates[index];
+                            if (third_gap && (!previous.third_gap || *third_gap<*previous.third_gap))
+                                previous.third_gap=third_gap;
+                            if (tie(preferred,side_score)>
+                                tie(previous.preferred_side_contacts,previous.side_overlap_score)) {
+                                previous.preferred_side_contacts=preferred;
+                                previous.side_overlap_score=side_score;
+                            }
+                            return true;
+                        };
+                        size_t* remembered=nullptr;
+                        bool* cached_valid=nullptr;
+                        if (use_fitted || geometric_packing) {
+                            if (origin.x<translation_lo.x-geometric_epsilon || origin.x>translation_hi.x+geometric_epsilon ||
+                                origin.y<translation_lo.y-geometric_epsilon || origin.y>translation_hi.y+geometric_epsilon) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseOriginBounds);
+                                return false;
+                            }
+                        }
+                        if (cavity || constraints) {
+                            ProfileScope check(profile,ProfilePhase::cavity_origin_checks);
+                            if (!(constraints ? constraints->possible(origin) : cavity->possible(origin))) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseCavityReject);
+                                if (cavity_memo) ++cavity_memo->stats.rejected_origins;
+                                return false;
+                            }
+                        }
+                        if (retain) {
+                            const pair position{origin.x,origin.y};
+                            if (auto known=origins.find(position); known!=origins.end()) {
+                                if (!known->second && diagnostics)
+                                    diagnostics->bump(PlacementRejectReason::PoseDuplicateOrigin);
+                                feasible_origin|=known->second;
+                                return known->second;
+                            }
+                            if (origins.size()<8192) cached_valid=&origins.try_emplace(position,false).first->second;
+                        } else if (use_fitted) {
+                            auto [seen,fresh]=tried_origins.try_emplace(pair{origin.x,origin.y},rejected);
+                            if (!fresh) return reuse(seen->second);
+                            remembered=&seen->second;
+                        }
+                        Poly world=rotated;
+                        for (Vec2& q : world.outer) q=q+origin;
+                        for (auto& hole : world.holes) for (Vec2& q : hole) q=q+origin;
+                        Tile tile{type,move(world),z,form.height,third_gap,preferred,side_score};
+                        tile.has_profile_pose=true;
+                        tile.profile_form_index=fi;
+                        tile.profile_c=c;
+                        tile.profile_s=s;
+                        tile.profile_origin=origin;
+#ifdef PACKER_BENCH_CAPTURE_POLYNOMIAL_POSE
+                        PACKER_BENCH_CAPTURE_POLYNOMIAL_POSE(form.poly,origin,c,s);
+#endif
+                        if (use_fitted && !fits(tile,prior,nominal_three_contacts,profile,diagnostics)) {
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseFitReject);
+                            return false;
+                        }
+                        if (retain) {
+                            auto key=make_shared<const HashedTileKey>(tile_key(tile,tile.poly()));
+                            if (emitted.contains(key)) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseDuplicateGeometry);
+                                feasible_origin=true;
+                                if (cached_valid) *cached_valid=true;
+                                return true;
+                            }
+                            if (!use_fitted && !fits(tile,prior,nominal_three_contacts,profile,diagnostics)) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseFitReject);
+                                return false;
+                            }
+                            feasible_origin=true;
+                            if (cached_valid) *cached_valid=true;
+                            tile.exact_key=move(key);
+                            if (emitted.size()<16384) emitted.insert(tile.exact_key);
+                            candidates.push_back(move(tile));
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::CandidateAccepted);
+                            return true;
+                        }
+                        auto [entry,inserted]=attempted.try_emplace(tile_key(tile,tile.poly()),rejected);
+                        if (!inserted) {
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseDuplicateGeometry);
+                            if (remembered) *remembered=entry->second;
+                            return reuse(entry->second);
+                        }
+                        if (!use_fitted && !fits(tile,prior,nominal_three_contacts,profile,diagnostics)) {
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseFitReject);
+                            return false;
+                        }
+                        feasible_origin=true;
+                        tile.exact_key=make_shared<const HashedTileKey>(entry->first);
+                        entry->second=candidates.size();
+                        if (remembered) *remembered=entry->second;
+                        candidates.push_back(move(tile));
+                        if (diagnostics) diagnostics->bump(PlacementRejectReason::CandidateAccepted);
+                        return true;
+                    };
+                    auto try_pose = [&](const SideFace& u, const Surface& a, Vec2 origin,
+                                        optional<double> third_gap=nullopt,
+                                        double second_overlap=0, const Surface* second=nullptr) {
+                        const double overlap=side_overlap_fraction(u,a,origin,z,form.height,use_fitted);
+                        if (!usable_side_contact(overlap,a)) {
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::PairPrimarySideOverlapFail);
+                            return false;
+                        }
+                        int preferred=0;
+                        if (rank_wide_contacts) {
+                            preferred=overlap+geometric_epsilon>=preferred_overlap(a);
+                            if (second && second_overlap+geometric_epsilon>=preferred_overlap(*second)) ++preferred;
+                        }
+                        return add_pose(origin,third_gap,preferred,rank_wide_contacts ? overlap+second_overlap : 0);
+                    };
+                    if (geometric_packing && !nominal_three_contacts && yaw<4 && !resume_pairs) {
+                        const Vec2 lo=Vec2{}-translation_lo,hi=Vec2{width,depth}-translation_hi;
+                        auto plain=[&](double x,double y) { add_pose({x,y},nullopt,0,0); };
+                        for (double x : {translation_lo.x,translation_hi.x})
+                            for (double y : {translation_lo.y,translation_hi.y}) plain(x,y);
+                        for (const auto& placed : prior) {
+                            if (stop()) return;
+                            if (min(z+form.height,placed.top())-max(z,placed.z)<-geometric_epsilon) continue;
+                            for (double x : {placed.lo.x-hi.x,placed.hi.x-lo.x})
+                                for (double y : {placed.lo.y-lo.y,placed.hi.y-hi.y}) plain(x,y);
+                            for (double y : {placed.lo.y-hi.y,placed.hi.y-lo.y})
+                                for (double x : {placed.lo.x-lo.x,placed.hi.x-hi.x}) plain(x,y);
+                        }
+                    }
+                    if (allow_endpoint_anchor) {
+                        // Fix the coordinate along a wide contact by aligning an endpoint.
+                        for (auto match : matches) {
+                            if (stop()) return;
+                            const auto& side=sides[match.moving]; const auto& target=*anchors[match.target];
+                            for (Vec2 a : {side.a,side.b}) for (Vec2 b : {target.a,target.b}) {
+                                ++match_count;
+                                try_pose(side,target,b-a);
+                            }
+                        }
+                    }
+                    vector<uint64_t> partners;
+                    uint64_t previous_membership=0;
+                    for (size_t i=resume_pairs ? (*from)[4] : 0; i+1<matches.size(); ++i) {
+                        const size_t first=resume_pairs && i==(*from)[4] ? (*from)[5]+1 : i+1;
+                        if (first>=matches.size()) continue;
+                        if (pair_index && (i&31)==0 && stop(true)) return;
+                        const auto membership=matches[i].cavity_cells;
+                        if (pair_index && membership && membership!=previous_membership) {
+                            pair_index->select(membership,partners);
+                            previous_membership=membership;
+                        }
+                        auto next_partner=[&](size_t offset) {
+                            if (!pair_index) return offset;
+                            return membership ? pair_index->next(partners,offset) : matches.size();
+                        };
+                        size_t counted=first;
+                        for (size_t j=next_partner(first);j<matches.size();j=next_partner(j+1)) {
+                            if (((j&255)==0 || (cursor && lazy_batch && candidates.size()>=lazy_batch)) && stop(true)) return;
+                            if (cavity_memo) cavity_memo->stats.rejected_pairs+=j-counted;
+                            counted=j+1;
+                            if (cavity_memo) ++cavity_memo->stats.visited_pairs;
+                            if (cursor) {
+                                cursor->after={slot,fi,zi,yaw,i,j};
+                                cursor->positioned=true;
+                            }
+                            slice_progress=true;
+                            const auto& u=sides[matches[i].moving]; const auto& v=sides[matches[j].moving];
+                            if (diagnostics) diagnostics->bump(PlacementRejectReason::PairConsidered);
+                            double det=cross2(u.normal,v.normal);
+                            if (abs(det)<1e-9) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::PairParallel);
+                                continue;
+                            }
+                            if (screen) {
+                                ProfileScope check(profile,ProfilePhase::cavity_screen_checks);
+                                if (!screen->possible(matches[i].window.intersect(matches[j].window))) {
+                                    if (diagnostics) diagnostics->bump(PlacementRejectReason::PairScreenReject);
+                                    continue;
+                                }
+                            }
+                            const auto& a=*anchors[matches[i].target]; const auto& b=*anchors[matches[j].target];
+                            if (nominal_three_contacts) {
+                                auto face_rank=[&](const Match& match) {
+                                    const auto& side=base_sides[match.moving];
+                                    const auto& target=*anchors[match.target];
+                                    const Vec2 moving_edge=side.b-side.a,target_edge=target.b-target.a;
+                                    return tuple{dot2(moving_edge,moving_edge),dot2(target_edge,target_edge),
+                                        match.moving,target.a.x,target.a.y,target.b.x,target.b.y,
+                                        target.normal.x,target.normal.y,target.offset};
+                                };
+                                const auto& primary=face_rank(matches[i])>face_rank(matches[j]) ? matches[i] : matches[j];
+                                const auto& side=base_sides[primary.moving];
+                                const auto& target=*anchors[primary.target];
+                                const double yaw_epsilon=5e-6;
+                                if (fabs(c+dot2(side.normal,target.normal))>yaw_epsilon ||
+                                    fabs(s+cross2(side.normal,target.normal))>yaw_epsilon) {
+                                    if (diagnostics) diagnostics->bump(PlacementRejectReason::PairYawFilter);
+                                    continue;
+                                }
+                                const auto origin=[&] {
+                                    ProfileScope solve(profile,ProfilePhase::equations);
+                                    return contact_bands::nominal_origin(u,a,v,b);
+                                }();
+                                if (!origin) {
+                                    if (diagnostics) diagnostics->bump(PlacementRejectReason::PairOriginSolveFail);
+                                    continue;
+                                }
+                                ++match_count;
+                                const double overlap=side_overlap_fraction(v,b,*origin,z,form.height,use_fitted);
+                                if (usable_side_contact(overlap,b)) try_pose(u,a,*origin,nullopt,overlap,&b);
+                                else if (diagnostics) diagnostics->bump(PlacementRejectReason::PairSecondSideOverlapFail);
+                                continue;
+                            }
+                            if (use_fitted &&
+                                (!opposite(u,a) || !opposite(v,b) ||
+                                 u.fit_error+v.fit_error+a.fit_error+b.fit_error>geometric_epsilon)) {
+                                if (abs(cross2(a.normal,b.normal)) < 1e-6) {
+                                    if (diagnostics) diagnostics->bump(PlacementRejectReason::PairFaceNormalsParallel);
+                                    continue;
+                                }
+                                auto first=contact_bands::offset_band(u,a,contact_tol);
+                                auto second=contact_bands::offset_band(v,b,contact_tol);
+                                if (!first || !second) {
+                                    if (diagnostics) diagnostics->bump(PlacementRejectReason::PairContactBandFail);
+                                    continue;
+                                }
+                                ++match_count;
+                                const auto domain=[&] {
+                                    ProfileScope solve(profile,ProfilePhase::equations);
+                                    return contact_bands::translation_domain(*first,*second,a.normal,b.normal,
+                                                                             translation_lo,translation_hi);
+                                }();
+                                if (domain.empty() && diagnostics)
+                                    diagnostics->bump(PlacementRejectReason::PairSolveDomainEmpty);
+                                bool any_secondary_overlap=false;
+                                for (Vec2 origin : domain) {
+                                    const double overlap=side_overlap_fraction(v,b,origin,z,form.height,use_fitted);
+                                    if (usable_side_contact(overlap,b)) {
+                                        any_secondary_overlap=true;
+                                        if (try_pose(u,a,origin,nullopt,overlap,&b)) break;
+                                    }
+                                }
+                                if (!any_secondary_overlap && diagnostics)
+                                    diagnostics->bump(PlacementRejectReason::PairSecondSideOverlapFail);
+                                continue;
+                            }
+                            const Vec2 origin=[&] {
+                                ProfileScope solve(profile,ProfilePhase::equations);
+                                double rhs1=dot2(u.normal,a.a-u.a), rhs2=dot2(v.normal,b.a-v.a);
+                                return Vec2{(rhs1*v.normal.y-rhs2*u.normal.y)/det,
+                                            (u.normal.x*rhs2-v.normal.x*rhs1)/det};
+                            }();
+                            ++match_count;
+                            double second_overlap=side_overlap_fraction(v,b,origin,z,form.height);
+                            if (usable_side_contact(second_overlap,b)) {
+                                double plane_gap=max(abs(dot2(a.normal,u.a+origin)-a.physical_wall_offset.value_or(a.offset)),
+                                                     abs(dot2(b.normal,v.a+origin)-b.physical_wall_offset.value_or(b.offset)));
+                                try_pose(u,a,origin,min_contact_faces==2 ? optional<double>(plane_gap) : nullopt,
+                                         second_overlap,&b);
+                            } else if (diagnostics) {
+                                diagnostics->bump(PlacementRejectReason::PairSecondSideOverlapFail);
+                            }
+                        }
+                        if (pair_index) {
+                            if (cavity_memo) cavity_memo->stats.rejected_pairs+=matches.size()-counted;
+                            if (cursor) {
+                                cursor->after={slot,fi,zi,yaw,i,matches.size()-1};
+                                cursor->positioned=true;
+                            }
+                            slice_progress=true;
+                        }
+                    }
+                    if (min_contact_faces==2 && !prior.empty()) {
+                        for (auto match : matches) {
+                            if (stop()) return;
+                            const auto& side=sides[match.moving]; const auto& target=*anchors[match.target];
+                            auto slide=contact_slide(rotated,side,target,z,form.height,type);
+                            if (!slide) {
+                                if (diagnostics) diagnostics->bump(PlacementRejectReason::PairContactBandFail);
+                                continue;
+                            }
+                            auto free=legal_ranges(rotated,*slide,z,form.height,prior);
+                            for (const auto& other : sides) {
+                                if (abs(cross2(side.normal,other.normal))<1e-9) continue;
+                                for (const auto& third : targets) {
+                                    if (!opposite(other,third)) continue;
+                                    double base=dot2(third.normal,other.a+slide->offset)-third.offset;
+                                    double rate=dot2(third.normal,slide->direction);
+                                    for (auto band : free) {
+                                        if (!clip_overlap(band,other,third,*slide,z,form.height) ||
+                                            !clip(band,base,rate,0,numeric_limits<double>::infinity())) continue;
+                                        double u=rate>=0 ? band.first : band.second;
+                                        ++match_count;
+                                        Vec2 origin=slide->offset+slide->direction*u;
+                                        double overlap=rank_wide_contacts ?
+                                            side_overlap_fraction(other,third,origin,z,form.height) : 0;
+                                        try_pose(side,target,origin,max(0.0,base+rate*u),overlap,&third);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (single_side_contact_fallback && candidates.empty() &&
+                        prior.size()>=single_side_contact_fallback_min_depth) {
+                        // Relaxed construction: a normal three-face pose was not
+                        // found for this yaw.  Slide along each single lateral
+                        // contact.  legal_ranges() already intersects collision-
+                        // free intervals with exact coplanar support intervals.
+                        // Interval endpoints are obstacle/contact boundaries, not
+                        // fixed 1-degree/1-mm sampling.
+                        size_t fallback_added=0;
+                        constexpr size_t max_fallback_per_yaw=32;
+                        for (auto match : matches) {
+                            if (stop() || fallback_added>=max_fallback_per_yaw) break;
+                            const auto& side=sides[match.moving];
+                            const auto& target=*anchors[match.target];
+                            auto slide=contact_slide(rotated,side,target,z,form.height,type);
+                            if (!slide) continue;
+                            auto free=legal_ranges(rotated,*slide,z,form.height,prior);
+                            for (const auto& interval : free) {
+                                if (stop() || fallback_added>=max_fallback_per_yaw) break;
+                                const double lo=interval.first,hi=interval.second;
+                                if (hi<lo) continue;
+                                vector<double> samples{lo,hi};
+                                if (hi-lo>1e-6) samples.push_back((lo+hi)*.5);
+                                for (double u : samples) {
+                                    if (stop() || fallback_added>=max_fallback_per_yaw) break;
+                                    Vec2 origin=slide->offset+slide->direction*u;
+                                    if (try_pose(side,target,origin)) ++fallback_added;
+                                }
+                            }
+                        }
+                    }
+                    // Typed line/arc/circle contact backend.  A single contact
+                    // contributes one algebraic constraint on the translation;
+                    // every pair of distinct target faces is solved with the
+                    // common line-line / line-circle / circle-circle kernel.
+                    // Arc span membership and finite-segment membership are
+                    // checked directly on the primitives.  No arc is expanded
+                    // into tangent SideFaces here.
+                    const bool needs_typed_block=has_typed_moving_contacts || !typed_targets.empty();
+                    if(use_contour_features && !needs_typed_block)
+                        contour_typed_blocks_skipped_no_typed.fetch_add(1,memory_order_relaxed);
+                    if (use_contour_features && needs_typed_block) {
+                        contour_typed_blocks.fetch_add(1,memory_order_relaxed);
+                        struct TypedConstraint {
+                            ContactLocus locus;
+                            size_t target_uid=0;
+                            int moving_type=0; // 1 line, 2 arc, 3 circle
+                            int target_type=0;
+                            Vec2 target_lo{},target_hi{};
+                            Vec2 origin_lo{},origin_hi{};
+                            std::function<bool(Vec2)> valid;
+                        };
+                        vector<TypedConstraint> typed_constraints;
+                        Vec2 move_lo=rotated.outer.front(),move_hi=move_lo;
+                        for(Vec2 point : rotated.outer) {
+                            move_lo.x=min(move_lo.x,point.x); move_lo.y=min(move_lo.y,point.y);
+                            move_hi.x=max(move_hi.x,point.x); move_hi.y=max(move_hi.y,point.y);
+                        }
+                        Vec2 reachable_lo{},reachable_hi{};
+                        bool have_reachable=false;
+                        Vec2 cavity_lo{},cavity_hi{};
+                        if(cavity && cavity->bounding_box(cavity_lo,cavity_hi)) have_reachable=true;
+                        else if(constraints && constraints->bounding_box(cavity_lo,cavity_hi)) have_reachable=true;
+                        if(have_reachable) {
+                            const double reach_margin=20.0+2.0*contact_tol;
+                            reachable_lo=cavity_lo+move_lo-Vec2{reach_margin,reach_margin};
+                            reachable_hi=cavity_hi+move_hi+Vec2{reach_margin,reach_margin};
+                        }
+                        auto box_overlap=[&](Vec2 alo,Vec2 ahi,Vec2 blo,Vec2 bhi) {
+                            return alo.x<=bhi.x && alo.y<=bhi.y && blo.x<=ahi.x && blo.y<=ahi.y;
+                        };
+                        vector<const GroupedTargetLine*> local_grouped_target_lines;
+                        if(have_reachable) {
+                            for(const auto& group : grouped_target_lines)
+                                if(box_overlap(group.lo,group.hi,reachable_lo,reachable_hi))
+                                    local_grouped_target_lines.push_back(&group);
+                        } else {
+                            for(const auto& group : grouped_target_lines)
+                                local_grouped_target_lines.push_back(&group);
+                        }
+                        vector<const WorldTypedContact*> local_typed_targets;
+                        for(const auto* target_ptr : accessible_typed_targets) {
+                            const auto& target=*target_ptr;
+                            if(have_reachable &&
+                               !box_overlap(target.bounds_lo,target.bounds_hi,
+                                            reachable_lo,reachable_hi)) continue;
+                            local_typed_targets.push_back(&target);
+                        }
+                        auto segment_contains=[&](Vec2 point,Vec2 a,Vec2 b,double slack) {
+                            const Vec2 edge=b-a;
+                            const double edge2=dot2(edge,edge);
+                            if(edge2<=geometric_epsilon*geometric_epsilon) return false;
+                            const double t=dot2(point-a,edge)/edge2;
+                            const double projection_slack=slack/max(sqrt(edge2),geometric_epsilon);
+                            return t>=-projection_slack && t<=1.0+projection_slack;
+                        };
+                        auto primitive_slack=[](const ContactPrimitive& primitive) {
+                            return visit([](const auto& contact) {
+                                return max(1e-6,contact.max_error+1e-6);
+                            },primitive);
+                        };
+                        auto add_constraint=[&](TypedConstraint constraint) {
+                            contour_typed_contact_relations_examined.fetch_add(1,memory_order_relaxed);
+                            if(constraint.moving_type==2&&constraint.target_type==1)
+                                contour_typed_match_arc_line.fetch_add(1,memory_order_relaxed);
+                            else if(constraint.moving_type==1&&constraint.target_type==2)
+                                contour_typed_match_line_arc.fetch_add(1,memory_order_relaxed);
+                            else if(constraint.moving_type==2&&constraint.target_type==2)
+                                contour_typed_match_arc_arc.fetch_add(1,memory_order_relaxed);
+                            else if((constraint.moving_type==3&&constraint.target_type==1)||
+                                    (constraint.moving_type==1&&constraint.target_type==3))
+                                contour_typed_match_circle_line.fetch_add(1,memory_order_relaxed);
+                            else if((constraint.moving_type==3&&constraint.target_type==2)||
+                                    (constraint.moving_type==2&&constraint.target_type==3))
+                                contour_typed_match_circle_arc.fetch_add(1,memory_order_relaxed);
+                            else if(constraint.moving_type==3&&constraint.target_type==3)
+                                contour_typed_match_circle_circle.fetch_add(1,memory_order_relaxed);
+                            constraint.origin_lo.x=max(constraint.origin_lo.x,translation_lo.x);
+                            constraint.origin_lo.y=max(constraint.origin_lo.y,translation_lo.y);
+                            constraint.origin_hi.x=min(constraint.origin_hi.x,translation_hi.x);
+                            constraint.origin_hi.y=min(constraint.origin_hi.y,translation_hi.y);
+                            if(constraint.origin_lo.x>constraint.origin_hi.x+geometric_epsilon ||
+                               constraint.origin_lo.y>constraint.origin_hi.y+geometric_epsilon) {
+                                contour_typed_origin_bounds_rejected.fetch_add(1,memory_order_relaxed);
+                                return;
+                            }
+                            if(cavity || constraints) {
+                                cavity_filter::Window window{constraint.origin_lo,constraint.origin_hi};
+                                const uint64_t cells=constraints ?
+                                    constraints->intersecting_cells(window) :
+                                    cavity->intersecting_cells(window);
+                                if(!cells) {
+                                    contour_typed_matches_cavity_rejected.fetch_add(1,memory_order_relaxed);
+                                    return;
+                                }
+                            }
+                            contour_typed_matches_attempted.fetch_add(1,memory_order_relaxed);
+                            contour_typed_matches_considered.fetch_add(1,memory_order_relaxed);
+                            typed_constraints.push_back(move(constraint));
+                        };
+                        auto make_contact_locus=[&](Vec2 normal,double rhs) {
+                            return ContactLocus::line(normal,rhs);
+                        };
+                        auto line_origin_bounds=[&](Vec2 normal,double rhs,double tangent_lo,
+                                                   double tangent_hi,double slack) {
+                            const Vec2 tangent=perp_left(normal);
+                            const double normal_lo=rhs-slack,normal_hi=rhs+slack;
+                            const double tangent_lo2=tangent_lo-slack,tangent_hi2=tangent_hi+slack;
+                            Vec2 lo{1e300,1e300},hi{-1e300,-1e300};
+                            for(double nv : {normal_lo,normal_hi}) for(double tv : {tangent_lo2,tangent_hi2}) {
+                                const Vec2 origin=normal*nv+tangent*tv;
+                                lo.x=min(lo.x,origin.x); lo.y=min(lo.y,origin.y);
+                                hi.x=max(hi.x,origin.x); hi.y=max(hi.y,origin.y);
+                            }
+                            return pair<Vec2,Vec2>{lo,hi};
+                        };
+                        // Moving arc/circle against a target line segment.
+                        if (moving_contacts && !anchors.empty()) {
+                            for (const auto& moving_contact : moving_contacts->primitives) {
+                                if (holds_alternative<LineContact>(moving_contact)) continue;
+                                const ContactPrimitive moved=transform_contact(moving_contact,c,s,Vec2{});
+                                const double mslack=primitive_slack(moved);
+                                if (const auto* circle=std::get_if<CircleContact>(&moved)) {
+                                    const int side=circle->side>=0 ? 1 : -1;
+                                    const double radius=circle->radius+mslack;
+                                    for (const auto* group_ptr : local_grouped_target_lines) {
+                                        const auto& group=*group_ptr;
+                                        const Vec2 normal=group.normal;
+                                        const double rhs=group.distance-dot2(normal,circle->center)+side*radius;
+                                        ContactLocus locus=make_contact_locus(normal,rhs);
+                                        auto segments=group.segments;
+                                        const double slack=max(mslack,1e-6);
+                                        auto valid=[=](Vec2 origin) {
+                                            const Vec2 point=origin+circle->center-normal*(side*radius);
+                                            for (const auto& [a,b] : segments)
+                                                if(segment_contains(point,a,b,slack)) return true;
+                                            return false;
+                                        };
+                                        const Vec2 tangent=perp_left(normal);
+                                        const auto [origin_lo,origin_hi]=line_origin_bounds(normal,rhs,
+                                            group.tangent_lo-dot2(tangent,circle->center),
+                                            group.tangent_hi-dot2(tangent,circle->center),slack);
+                                        add_constraint({move(locus),group.uid,3,1,group.lo,group.hi,
+                                                        origin_lo,origin_hi,move(valid)});
+                                    }
+                                } else if (const auto* arc=std::get_if<ArcContact>(&moved)) {
+                                    const int side=arc->side>=0 ? 1 : -1;
+                                    const double radius=arc->radius+mslack;
+                                    const double angular_slack=max(1e-6,mslack/max(arc->radius,1e-6));
+                                    for (const auto* group_ptr : local_grouped_target_lines) {
+                                        const auto& group=*group_ptr;
+                                        const Vec2 normal=group.normal;
+                                        const Vec2 local_radial=unrotate_vec2(normal*(-static_cast<double>(side)),c,s);
+                                        const double local_angle=atan2(local_radial.y,local_radial.x);
+                                        if(!angle_on_arc(local_angle,*arc,angular_slack)) continue;
+                                        const double rhs=group.distance-dot2(normal,arc->center)+side*radius;
+                                        ContactLocus locus=make_contact_locus(normal,rhs);
+                                        auto segments=group.segments;
+                                        const double slack=max(mslack,1e-6);
+                                        auto valid=[=](Vec2 origin) {
+                                            const Vec2 point=origin+arc->center-normal*(side*radius);
+                                            for (const auto& [a,b] : segments)
+                                                if(segment_contains(point,a,b,slack)) return true;
+                                            return false;
+                                        };
+                                        const Vec2 tangent=perp_left(normal);
+                                        const auto [origin_lo,origin_hi]=line_origin_bounds(normal,rhs,
+                                            group.tangent_lo-dot2(tangent,arc->center),
+                                            group.tangent_hi-dot2(tangent,arc->center),slack);
+                                        add_constraint({move(locus),group.uid,2,1,group.lo,group.hi,
+                                                        origin_lo,origin_hi,move(valid)});
+                                    }
+                                }
+                            }
+                        }
+                        // Moving line against a target arc/circle primitive.
+                        for (const auto& side : sides) {
+                            const Vec2 normal=side.normal;
+                            for (const auto* target_ptr : local_typed_targets) {
+                                const auto& target=*target_ptr;
+                                if (const auto* arc=std::get_if<ArcContact>(&target.primitive)) {
+                                    const int target_side=arc->side>=0 ? 1 : -1;
+                                    const double tslack=primitive_slack(target.primitive);
+                                    const double radius=arc->radius+tslack;
+                                    const Vec2 radial=normal*(-static_cast<double>(target_side));
+                                    const double angle=atan2(radial.y,radial.x);
+                                    const double angular_slack=max(1e-6,tslack/max(arc->radius,1e-6));
+                                    if(!angle_on_arc(angle,*arc,angular_slack)) continue;
+                                    const Vec2 point=arc->center+radial*radius;
+                                    const double rhs=dot2(normal,point)-dot2(normal,side.a);
+                                    ContactLocus locus=make_contact_locus(normal,rhs);
+                                    Vec2 a=side.a,b=side.b;
+                                    const double slack=max(tslack,1e-6);
+                                    auto valid=[=](Vec2 origin) {
+                                        return segment_contains(point,a+origin,b+origin,slack);
+                                    };
+                                    const Vec2 tangent=perp_left(normal);
+                                    const auto [origin_lo,origin_hi]=line_origin_bounds(normal,rhs,
+                                        min(dot2(tangent,point-a),dot2(tangent,point-b)),
+                                        max(dot2(tangent,point-a),dot2(tangent,point-b)),slack);
+                                    add_constraint({move(locus),target.target_uid,1,2,target.bounds_lo,
+                                                    target.bounds_hi,origin_lo,origin_hi,move(valid)});
+                                } else if (const auto* circle=std::get_if<CircleContact>(&target.primitive)) {
+                                    const int target_side=circle->side>=0 ? 1 : -1;
+                                    const double tslack=primitive_slack(target.primitive);
+                                    const double radius=circle->radius+tslack;
+                                    const Vec2 radial=normal*(-static_cast<double>(target_side));
+                                    const Vec2 point=circle->center+radial*radius;
+                                    const double rhs=dot2(normal,point)-dot2(normal,side.a);
+                                    ContactLocus locus=make_contact_locus(normal,rhs);
+                                    Vec2 a=side.a,b=side.b;
+                                    const double slack=max(tslack,1e-6);
+                                    auto valid=[=](Vec2 origin) {
+                                        return segment_contains(point,a+origin,b+origin,slack);
+                                    };
+                                    const Vec2 tangent=perp_left(normal);
+                                    const auto [origin_lo,origin_hi]=line_origin_bounds(normal,rhs,
+                                        min(dot2(tangent,point-a),dot2(tangent,point-b)),
+                                        max(dot2(tangent,point-a),dot2(tangent,point-b)),slack);
+                                    add_constraint({move(locus),target.target_uid,1,3,target.bounds_lo,
+                                                    target.bounds_hi,origin_lo,origin_hi,move(valid)});
+                                }
+                            }
+                        }
+                        // Moving arc/circle against target arc/circle.  The
+                        // relative-centre distance is a circle locus for the
+                        // translation origin; side signs select external versus
+                        // internal tangency.
+                        if (moving_contacts) for (const auto& moving_contact : moving_contacts->primitives) {
+                            if (holds_alternative<LineContact>(moving_contact)) continue;
+                            const ContactPrimitive moved=transform_contact(moving_contact,c,s,Vec2{});
+                            for (const auto* target_ptr : local_typed_targets) {
+                                const auto& target=*target_ptr;
+                                const int moving_type=holds_alternative<ArcContact>(moved)?2:3;
+                                const int target_type=holds_alternative<ArcContact>(target.primitive)?2:3;
+                                Vec2 moving_center{},target_center{};
+                                double moving_radius=0,target_radius=0;
+                                int moving_side=1,target_side=1;
+                                const ArcContact* moving_arc=std::get_if<ArcContact>(&moved);
+                                const CircleContact* moving_circle=std::get_if<CircleContact>(&moved);
+                                const ArcContact* target_arc=std::get_if<ArcContact>(&target.primitive);
+                                const CircleContact* target_circle=std::get_if<CircleContact>(&target.primitive);
+                                if(moving_arc) {
+                                    moving_center=moving_arc->center; moving_radius=moving_arc->radius;
+                                    moving_side=moving_arc->side>=0?1:-1;
+                                } else if(moving_circle) {
+                                    moving_center=moving_circle->center; moving_radius=moving_circle->radius;
+                                    moving_side=moving_circle->side>=0?1:-1;
+                                } else continue;
+                                if(target_arc) {
+                                    target_center=target_arc->center; target_radius=target_arc->radius;
+                                    target_side=target_arc->side>=0?1:-1;
+                                } else if(target_circle) {
+                                    target_center=target_circle->center; target_radius=target_circle->radius;
+                                    target_side=target_circle->side>=0?1:-1;
+                                } else continue;
+                                const double mslack=primitive_slack(moved);
+                                const double tslack=primitive_slack(target.primitive);
+                                if(moving_arc && target_arc) {
+                                    const double normal_angular_slack=max(1e-6,
+                                        max(mslack/max(moving_arc->radius,1e-6),
+                                            tslack/max(target_arc->radius,1e-6)));
+                                    if(!arc_normal_spans_can_oppose(*moving_arc,*target_arc,
+                                                                   normal_angular_slack)) {
+                                        contour_typed_arc_arc_normal_rejected.fetch_add(
+                                            1,memory_order_relaxed);
+                                        continue;
+                                    }
+                                }
+                                moving_radius+=mslack; target_radius+=tslack;
+                                const bool same_side=moving_side==target_side;
+                                const double signed_radius=moving_radius+(same_side?target_radius:-target_radius);
+                                const double expected=fabs(signed_radius);
+                                if(expected<=geometric_epsilon) continue;
+                                ContactLocus locus=ContactLocus::circle(target_center-moving_center,expected);
+                                const double moving_angular_slack=max(1e-6,mslack/max(moving_radius,1e-6));
+                                const double target_angular_slack=max(1e-6,tslack/max(target_radius,1e-6));
+                                auto valid=[=](Vec2 origin) {
+                                    const Vec2 cm=origin+moving_center;
+                                    const Vec2 delta=cm-target_center;
+                                    const double distance=len2(delta);
+                                    if(fabs(distance-expected)>max(1e-5,1e-7*max(1.0,expected))) return false;
+                                    const Vec2 moving_radial=(target_center-cm)/signed_radius;
+                                    if(moving_arc) {
+                                        const Vec2 local=unrotate_vec2(moving_radial,c,s);
+                                        if(!angle_on_arc(atan2(local.y,local.x),*moving_arc,moving_angular_slack)) return false;
+                                    }
+                                    const Vec2 point=cm+moving_radial*moving_radius;
+                                    const Vec2 target_radial=point-target_center;
+                                    if(target_arc) {
+                                        if(len2(target_radial)<=geometric_epsilon) return false;
+                                        if(!angle_on_arc(atan2(target_radial.y,target_radial.x),*target_arc,
+                                                         target_angular_slack)) return false;
+                                    }
+                                    return true;
+                                };
+                                const double origin_slack=expected+max(1e-5,contact_tol);
+                                const Vec2 origin_lo=locus.center-Vec2{origin_slack,origin_slack};
+                                const Vec2 origin_hi=locus.center+Vec2{origin_slack,origin_slack};
+                                add_constraint({move(locus),target.target_uid,moving_type,target_type,
+                                                target.bounds_lo,target.bounds_hi,origin_lo,origin_hi,
+                                                move(valid)});
+                            }
+                        }
+                        auto bump_typed_pair=[&](const TypedConstraint& first,
+                                                 const TypedConstraint& second) {
+                            auto has=[&](int moving_type,int target_type) {
+                                return (first.moving_type==moving_type && first.target_type==target_type) ||
+                                       (second.moving_type==moving_type && second.target_type==target_type);
+                            };
+                            if(has(1,2)) contour_typed_line_arc.fetch_add(1,memory_order_relaxed);
+                            else if(has(2,1)) contour_typed_arc_line.fetch_add(1,memory_order_relaxed);
+                            else if(has(2,2)) contour_typed_arc_arc.fetch_add(1,memory_order_relaxed);
+                            else if(has(3,1)||has(1,3))
+                                contour_typed_circle_line.fetch_add(1,memory_order_relaxed);
+                            else if(has(3,2)||has(2,3))
+                                contour_typed_circle_arc.fetch_add(1,memory_order_relaxed);
+                            else if(has(3,3))
+                                contour_typed_circle_circle.fetch_add(1,memory_order_relaxed);
+                        };
+                        contour_typed_constraints_total.fetch_add(typed_constraints.size(),memory_order_relaxed);
+                        if(!typed_constraints.empty()) {
+                            contour_typed_yaws_with_constraints.fetch_add(1,memory_order_relaxed);
+                            uint64_t previous_constraints_max=
+                                contour_typed_constraints_max.load(memory_order_relaxed);
+                            while(previous_constraints_max<typed_constraints.size() &&
+                                  !contour_typed_constraints_max.compare_exchange_weak(
+                                      previous_constraints_max,typed_constraints.size(),
+                                      memory_order_relaxed)) {}
+                        }
+                        const double move_width=move_hi.x-move_lo.x;
+                        const double move_height=move_hi.y-move_lo.y;
+                        const double move_diagonal=hypot(move_width,move_height);
+                        // Both target contact points must lie on the moving
+                        // footprint, so their separation cannot exceed its
+                        // diameter, and their axis differences cannot exceed
+                        // the moved bounding box.  Fitted-feature error and
+                        // contact tolerance only widen these necessary
+                        // conditions; they never prune a geometrically possible
+                        // two-contact pose.
+                        const double contact_reach=move_diagonal+2.0*contact_tol+20.0;
+                        size_t typed_pairs_since_stop=0;
+                        uint64_t typed_pair_checks_this_yaw=0;
+                        for(size_t i=0;i<typed_constraints.size();++i) {
+                            for(size_t j=i+1;j<typed_constraints.size();++j) {
+                                if(typed_constraints[i].target_uid==typed_constraints[j].target_uid) continue;
+                                if((++typed_pairs_since_stop&255)==0 && stop(true)) return;
+                                const auto& first=typed_constraints[i];
+                                const auto& second=typed_constraints[j];
+                                if(first.locus.kind==ContactLocus::Kind::Line &&
+                                   second.locus.kind==ContactLocus::Kind::Line &&
+                                   fabs(cross2(first.locus.normal,second.locus.normal))<1e-9)
+                                    continue;
+                                if(first.locus.kind==ContactLocus::Kind::Circle &&
+                                   second.locus.kind==ContactLocus::Kind::Circle &&
+                                   dist2(first.locus.center,second.locus.center)<=1e-9 &&
+                                   fabs(first.locus.radius-second.locus.radius)<=1e-9)
+                                    continue;
+                                const double dx=max({0.0,first.target_lo.x-second.target_hi.x,
+                                                     second.target_lo.x-first.target_hi.x});
+                                const double dy=max({0.0,first.target_lo.y-second.target_hi.y,
+                                                     second.target_lo.y-first.target_hi.y});
+                                if(hypot(dx,dy)>contact_reach ||
+                                   dx>move_width+2.0*contact_tol+20.0 ||
+                                   dy>move_height+2.0*contact_tol+20.0 ||
+                                   first.origin_lo.x>second.origin_hi.x+1e-6 ||
+                                   second.origin_lo.x>first.origin_hi.x+1e-6 ||
+                                   first.origin_lo.y>second.origin_hi.y+1e-6 ||
+                                   second.origin_lo.y>first.origin_hi.y+1e-6) {
+                                    contour_typed_pairs_spatially_rejected.fetch_add(1,memory_order_relaxed);
+                                    continue;
+                                }
+                                contour_typed_pairs_considered.fetch_add(1,memory_order_relaxed);
+                                ++typed_pair_checks_this_yaw;
+                                contour_typed_pair_checks_total.fetch_add(1,memory_order_relaxed);
+                                ++match_count;
+                                bump_typed_pair(typed_constraints[i],typed_constraints[j]);
+                                auto origins=solve_contact_loci(typed_constraints[i].locus,
+                                                                typed_constraints[j].locus);
+                                for(Vec2 origin : origins) {
+                                    if(!isfinite(origin.x)||!isfinite(origin.y)) continue;
+                                    if(!typed_constraints[i].valid(origin)||!typed_constraints[j].valid(origin)) continue;
+                                    contour_typed_origins_emitted.fetch_add(1,memory_order_relaxed);
+                                    add_pose(origin,nullopt,0,0);
+                                }
+                            }
+                        }
+                        if(typed_pair_checks_this_yaw) {
+                            uint64_t previous_pairs_max=contour_typed_pair_checks_max.load(memory_order_relaxed);
+                            while(previous_pairs_max<typed_pair_checks_this_yaw &&
+                                  !contour_typed_pair_checks_max.compare_exchange_weak(
+                                      previous_pairs_max,typed_pair_checks_this_yaw,
+                                      memory_order_relaxed)) {}
+                        }
+                    }
+                    if (!resume_pairs && !feasible_origin) {
+                        if (diagnostics) diagnostics->bump(PlacementRejectReason::YawNoFeasibleOrigin);
+                        remember_empty();
+                    }
+                    slice_progress=true;
+                }
+            }
+            }
+        }
+        };
+        generate_phase(cursor || geometric_packing ? -1 : phase);
+        if (cursor) cursor->finished=!paused;
+        if (!cursor && !exact_only && fixed_support_fallback && phase==0 && candidates.empty() && !stop())
+            generate_phase(1);
+        return candidates;
+    }
+
+    Json encode(const Layout& layout) const {
+        Json items(Json::Array{});
+        for (const auto& t : layout) {
+            Json points(Json::Array{});
+            for (Vec2 q : t.poly().outer) points.push_back(Json::Array{q.x,q.y});
+            Json entry=Json::Object{{"type_id",input.parts[t.type].id},{"outer_mm",move(points)},
+                {"z_mm",t.z},{"height_mm",t.height}};
+            if (!t.poly().holes.empty()) {
+                Json holes(Json::Array{});
+                for (const auto& ring : t.poly().holes) {
+                    Json vertices(Json::Array{});
+                    for (Vec2 q : ring) vertices.push_back(Json::Array{q.x,q.y});
+                    holes.push_back(move(vertices));
+                }
+                entry["holes_mm"]=move(holes);
+            }
+            if (t.third_gap) entry["third_face_gap_mm"]=*t.third_gap;
+            if (t.has_profile_pose) {
+                entry["form_index"]=static_cast<int64_t>(t.profile_form_index);
+                entry["rotation_deg"]=atan2(t.profile_s,t.profile_c)*180.0/PI;
+                entry["position_mm"]=Json::Array{t.profile_origin.x,t.profile_origin.y,t.z};
+            }
+            if (rank_wide_contacts) {
+                entry["preferred_side_contacts"]=t.preferred_side_contacts;
+                entry["side_overlap_score"]=t.side_overlap_score;
+            }
+            items.push_back(move(entry));
+        }
+        return items;
+    }
+
+    Tile decode_tile(const Json& item) const {
+        auto type=find_if(input.parts.begin(),input.parts.end(),[&](const PartType& p) {
+            return p.id==item.at("type_id").s();
+        });
+        if (type==input.parts.end()) throw runtime_error("CHECKPOINT: unknown face-tiling type");
+        Poly poly{read_points(item.at("outer_mm"),"checkpoint outline"),{}};
+        ensure_winding(poly.outer,true);
+        for (const auto& ring : item.at("holes_mm").a()) {
+            auto hole=read_points(ring,"checkpoint hole");
+            ensure_winding(hole,false);
+            poly.holes.push_back(move(hole));
+        }
+        Tile tile{static_cast<size_t>(type-input.parts.begin()),move(poly),
+            item.at("z_mm").n(0),item.at("height_mm").n(layered ? -1 : thickness),
+            item.at("third_face_gap_mm").is_num() ?
+                optional<double>(item.at("third_face_gap_mm").n()) : nullopt,
+            static_cast<int>(item.at("preferred_side_contacts").n(0)),item.at("side_overlap_score").n(0)};
+        tile.exact_key=make_shared<const HashedTileKey>(tile_key(tile,tile.poly()));
+        return tile;
+    }
+
+    Layout decode(const Json& j) const {
+        if (!j.is_arr()) throw runtime_error("CHECKPOINT: invalid face-tiling layout");
+        Layout layout;
+        for (const auto& item : j.a()) {
+            Tile tile=decode_tile(item);
+            if (tile.height<=0 || !fits(tile,layout)) throw runtime_error("CHECKPOINT: invalid face-tiling placement");
+            layout.push_back(move(tile));
+        }
+        return layout;
+    }
+};
+
+// Selftest hook: exercise the real candidate backend, not just JSON parsing.
+// Returns the same {name,passed,detail} rows used by main's selftest harness.
+Json candidate_backend_selftest(const Problem& problem) {
+    Json results(Json::Array{});
+    auto add=[&](const string& name,bool pass,const string& detail) {
+        results.push_back(Json(Json::Object{{"name",name},{"passed",pass},{"detail",detail}}));
+    };
+    try {
+        Model model(problem);
+        if (model.shapes.empty() || model.shapes[0].empty()) {
+            add("typed backend has a form",false,"no shapes built");
+            return results;
+        }
+        const Form& form=model.shapes[0][0];
+        auto contacts=model.feature_contact_primitives(form);
+        size_t circles=0,arcs=0,lines=0;
+        if (contacts) for (const auto& contact : contacts->primitives) {
+            if (holds_alternative<LineContact>(contact)) ++lines;
+            else if (holds_alternative<ArcContact>(contact)) ++arcs;
+            else if (holds_alternative<CircleContact>(contact)) ++circles;
+        }
+        add("typed contact primitives preserve circle geometry",contacts&&circles==1,
+            "lines="+to_string(lines)+", arcs="+to_string(arcs)+", circles="+to_string(circles));
+        auto tangent_sides=model.feature_anchor_faces(form);
+        add("circle feature does not become tangent SideFaces",tangent_sides.empty(),
+            "side_faces="+to_string(tangent_sides.size()));
+        Tile placed_tile{0,form.poly,0,form.height};
+        placed_tile.has_profile_pose=true;
+        placed_tile.profile_form_index=0;
+        placed_tile.profile_c=1;
+        placed_tile.profile_s=0;
+        placed_tile.profile_origin={80,90};
+        auto target_sides=model.target_anchor_faces(placed_tile);
+        add("circle target does not become tangent SideFaces",target_sides.empty(),
+            "target_side_faces="+to_string(target_sides.size()));
+        auto target_contacts=model.target_contact_primitives(placed_tile);
+        bool target_circle=false;
+        if(contacts) for(const auto& source : contacts->primitives) {
+            const auto* source_circle=std::get_if<CircleContact>(&source);
+            if(!source_circle) continue;
+            for(const auto& target : target_contacts) {
+                const auto* target_circle_contact=std::get_if<CircleContact>(&target);
+                if(target_circle_contact &&
+                   fabs(target_circle_contact->center.x-(source_circle->center.x+80))<1e-7 &&
+                   fabs(target_circle_contact->center.y-(source_circle->center.y+90))<1e-7)
+                    target_circle=true;
+            }
+        }
+        add("circle target primitive is translated without chordification",target_circle,
+            "target_contacts="+to_string(target_contacts.size()));
+        Layout prior;
+        uint64_t matches=0;
+        auto candidates=model.placements(prior,matches);
+        const auto typed_origins=model.contour_typed_origins_emitted.load(memory_order_relaxed);
+        add("typed candidate backend emits a real first-piece pose",!candidates.empty(),
+            "candidates="+to_string(candidates.size())+", typed_origins="+to_string(typed_origins)+
+            ", equations="+to_string(matches));
+    } catch (const exception& e) {
+        add("typed backend selftest harness",false,string("exception: ")+e.what());
+    }
+    return results;
+}
+
+#include "face_parallel.hpp"
+#include "face_checkpoint.hpp"
+
+static int verify_layout(const Model& model,const CliOptions& opts) {
+    const Json file=parse_json_file(opts.verify_layout);
+    if (file.at("schema").s()!="face-layout-poses/v1" || !file.at("placements").is_arr())
+        throw runtime_error("INVALID: expected a face-layout-poses/v1 placement list");
+    const auto& parts=model.input.parts;
+    vector<int> remaining;
+    for (const auto& part : parts) remaining.push_back(part.quantity);
+    Layout placed;
+    for (const auto& row : file.at("placements").a()) {
+        const string id=row.at("type_id").s();
+        const auto entry=find_if(parts.begin(),parts.end(),[&](const auto& part) {return part.id==id;});
+        if (entry==parts.end()) throw runtime_error("INVALID: unknown reference part "+id);
+        const size_t type=entry-parts.begin();
+        const double form_index=row.at("form_index").n(-1);
+        const double degrees=row.at("rotation_deg").n(numeric_limits<double>::quiet_NaN());
+        const auto& position=row.at("position_mm");
+        if (--remaining[type]<0 || !(form_index>=0 && form_index<model.shapes[type].size() &&
+            floor(form_index)==form_index) || !isfinite(degrees) || !position.is_arr() || position.a().size()!=3)
+            throw runtime_error("INVALID: reference part count, orientation or position for "+id);
+        const double missing=numeric_limits<double>::quiet_NaN();
+        const Vec2 origin{position[0].n(missing),position[1].n(missing)};
+        const double z=position[2].n(missing);
+        if (!isfinite(origin.x)||!isfinite(origin.y)||!isfinite(z))
+            throw runtime_error("INVALID: nonfinite reference coordinate for "+id);
+        const auto& form=model.shapes[type][static_cast<size_t>(form_index)];
+        const double angle=remainder(degrees,360.)*PI/180.;
+        Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
+        for (Vec2& point : world.outer) point=point+origin;
+        for (auto& hole : world.holes) for (Vec2& point : hole) point=point+origin;
+        Tile tile(type,move(world),z,form.height);
+        if (!model.fits(tile,placed))
+            throw runtime_error("INVALID: geometry or placement constraints failed at reference item "+
+                                to_string(placed.size()+1)+" ("+id+")");
+        placed.push_back(move(tile));
+    }
+    if (any_of(remaining.begin(),remaining.end(),[](int count) {return count!=0;}))
+        throw runtime_error("INVALID: incomplete reference inventory");
+    const double height=layout_height(placed);
+    Json check=Json::Object{{"status","verified_reference"},{"parts",placed.size()},
+        {"height_mm",height},{"lid_lift_mm",max(0.,height-model.input.boxH)},
+        {"geometric_packing",model.geometric_packing},{"placements",model.encode(placed)}};
+    write_text_atomic((fs::path(opts.output)/"result.json").string(),json_dump(check,2));
+    cout<<"verified_reference parts="<<placed.size()<<" height_mm="<<height
+        <<" lid_lift_mm="<<max(0.,height-model.input.boxH)<<endl;
+    return 0;
+}
+
+
+static Layout load_partial_seed_layout(const Model& model,const string& path,vector<int>& remaining) {
+    const Json file=parse_json_file(path);
+    if (file.at("schema").s()!="face-layout-poses/v1" || !file.at("placements").is_arr())
+        throw runtime_error("INVALID: probe seed must be a face-layout-poses/v1 placement list");
+    remaining.clear();
+    for (const auto& part : model.input.parts) remaining.push_back(part.quantity);
+    Layout placed;
+    for (const auto& row : file.at("placements").a()) {
+        const string id=row.at("type_id").s();
+        const auto entry=find_if(model.input.parts.begin(),model.input.parts.end(),
+            [&](const auto& part) {return part.id==id;});
+        if (entry==model.input.parts.end()) throw runtime_error("INVALID: unknown probe seed part "+id);
+        const size_t type=static_cast<size_t>(entry-model.input.parts.begin());
+        const double form_index=row.at("form_index").n(-1);
+        const double degrees=row.at("rotation_deg").n(numeric_limits<double>::quiet_NaN());
+        const auto& position=row.at("position_mm");
+        if (--remaining[type]<0 || !(form_index>=0 && form_index<model.shapes[type].size() &&
+            floor(form_index)==form_index) || !isfinite(degrees) || !position.is_arr() || position.a().size()!=3)
+            throw runtime_error("INVALID: probe seed count/orientation/position for "+id);
+        const double missing=numeric_limits<double>::quiet_NaN();
+        const Vec2 origin{position[0].n(missing),position[1].n(missing)};
+        const double z=position[2].n(missing);
+        if (!isfinite(origin.x)||!isfinite(origin.y)||!isfinite(z))
+            throw runtime_error("INVALID: nonfinite probe seed coordinate for "+id);
+        const auto& form=model.shapes[type][static_cast<size_t>(form_index)];
+        const double angle=remainder(degrees,360.)*PI/180.;
+        Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
+        for (Vec2& point : world.outer) point=point+origin;
+        for (auto& hole : world.holes) for (Vec2& point : hole) point=point+origin;
+        Tile tile(type,move(world),z,form.height);
+        // Preserve the source form/yaw/origin so a loaded seed can be written
+        // back out as a valid face-layout-poses/v1 file and independently
+        // re-verified.  Without this, seed-loaded tiles lose their profile
+        // identity even though their world polygon is correct.
+        tile.has_profile_pose=true;
+        tile.profile_form_index=static_cast<size_t>(form_index);
+        tile.profile_c=cos(angle);
+        tile.profile_s=sin(angle);
+        tile.profile_origin=origin;
+        if (!model.fits(tile,placed))
+            throw runtime_error("INVALID: probe seed placement failed at seed item "+
+                                to_string(placed.size()+1)+" ("+id+")");
+        placed.push_back(move(tile));
+    }
+    return placed;
+}
+
+static Json probe_tile_json(const Model& model,const Tile& tile) {
+    Json out(Json::Object{});
+    out["type_id"]=model.input.parts[tile.type].id;
+    out["z_mm"]=tile.z;
+    out["height_mm"]=tile.height;
+    out["top_mm"]=tile.top();
+    out["bbox_mm"]=Json::Array{tile.lo.x,tile.lo.y,tile.hi.x,tile.hi.y};
+    if (tile.has_profile_pose) {
+        out["form_index"]=static_cast<int64_t>(tile.profile_form_index);
+        out["rotation_deg"]=atan2(tile.profile_s,tile.profile_c)*180.0/PI;
+        out["position_mm"]=Json::Array{tile.profile_origin.x,tile.profile_origin.y,tile.z};
+    }
+    Json outer(Json::Array{});
+    for (Vec2 point : tile.poly().outer) outer.push_back(Json::Array{point.x,point.y});
+    out["outer_mm"]=move(outer);
+    Json holes(Json::Array{});
+    for (const auto& ring : tile.poly().holes) {
+        Json h(Json::Array{});
+        for (Vec2 point : ring) h.push_back(Json::Array{point.x,point.y});
+        holes.push_back(move(h));
+    }
+    if (!holes.a().empty()) out["holes_mm"]=move(holes);
+    return out;
+}
+
+static Layout decode_layout_poses_json(const Model& model,const Json& placements,
+                                             vector<int>& remaining,const string& where) {
+    if (!placements.is_arr()) throw runtime_error("CHECKPOINT: "+where+" must be an array");
+    remaining.clear();
+    for (const auto& part : model.input.parts) remaining.push_back(part.quantity);
+    Layout placed;
+    for (const auto& row : placements.a()) {
+        const string id=row.at("type_id").s();
+        const auto entry=find_if(model.input.parts.begin(),model.input.parts.end(),
+            [&](const auto& part) {return part.id==id;});
+        if (entry==model.input.parts.end())
+            throw runtime_error("CHECKPOINT: unknown part "+id+" in "+where);
+        const size_t type=static_cast<size_t>(entry-model.input.parts.begin());
+        const double form_index=row.at("form_index").n(-1);
+        const double degrees=row.at("rotation_deg").n(numeric_limits<double>::quiet_NaN());
+        const auto& position=row.at("position_mm");
+        if (--remaining[type]<0 || !(form_index>=0 && form_index<model.shapes[type].size() &&
+            floor(form_index)==form_index) || !isfinite(degrees) || !position.is_arr() ||
+            position.a().size()!=3)
+            throw runtime_error("CHECKPOINT: bad inventory/orientation/position for "+id+
+                                " in "+where);
+        const double missing=numeric_limits<double>::quiet_NaN();
+        const Vec2 origin{position[0].n(missing),position[1].n(missing)};
+        const double z=position[2].n(missing);
+        if (!isfinite(origin.x)||!isfinite(origin.y)||!isfinite(z))
+            throw runtime_error("CHECKPOINT: nonfinite coordinate for "+id+" in "+where);
+        const auto& form=model.shapes[type][static_cast<size_t>(form_index)];
+        const double angle=remainder(degrees,360.)*PI/180.;
+        Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
+        for (Vec2& point : world.outer) point=point+origin;
+        for (auto& hole : world.holes) for (Vec2& point : hole) point=point+origin;
+        Tile tile(type,move(world),z,form.height);
+        tile.has_profile_pose=true;
+        tile.profile_form_index=static_cast<size_t>(form_index);
+        tile.profile_c=cos(angle);
+        tile.profile_s=sin(angle);
+        tile.profile_origin=origin;
+        if (!model.fits(tile,placed))
+            throw runtime_error("CHECKPOINT: placement failed exact check at item "+
+                                to_string(placed.size()+1)+" ("+id+") in "+where);
+        placed.push_back(move(tile));
+    }
+    return placed;
+}
+
+static double type_volume(const Model& model,size_t type) {
+    double best=0;
+    for (const auto& form : model.shapes[type])
+        best=max(best,poly_area_abs(form.poly)*form.height);
+    return best;
+}
+
+static int probe_seed(Model& model,const CliOptions& opts) {
+    vector<int> remaining;
+    Layout seed=load_partial_seed_layout(model,opts.probe_seed,remaining);
+    const double seconds=opts.probe_seconds.value_or(5.0);
+    if (!(seconds>0 && seconds<=3600.0))
+        throw runtime_error("INVALID: --probe-seconds must be in (0,3600]");
+
+    vector<size_t> targets;
+    if (!opts.probe_type.empty()) {
+        const auto entry=find_if(model.input.parts.begin(),model.input.parts.end(),
+            [&](const auto& part) {return part.id==opts.probe_type;});
+        if (entry==model.input.parts.end())
+            throw runtime_error("INVALID: unknown --probe-type "+opts.probe_type);
+        const size_t type=static_cast<size_t>(entry-model.input.parts.begin());
+        if (remaining[type]<=0) throw runtime_error("INVALID: --probe-type is already fully placed in seed");
+        targets.push_back(type);
+    } else {
+        for (size_t type=0;type<remaining.size();++type) if (remaining[type]>0) targets.push_back(type);
+        stable_sort(targets.begin(),targets.end(),[&](size_t a,size_t b) {
+            const double va=type_volume(model,a),vb=type_volume(model,b);
+            if (va!=vb) return va>vb;
+            return model.input.parts[a].id<model.input.parts[b].id;
+        });
+    }
+
+    Json result(Json::Object{});
+    result["schema"]="face-tiling-probe/v1";
+    result["seed_file"]=opts.probe_seed;
+    result["seed_parts"]=static_cast<int64_t>(seed.size());
+    result["probe_seconds_per_type"]=seconds;
+    result["support_constraint"]="ignored during candidate generation; exact collision and bounds still enforced";
+    result["candidates"]=Json(Json::Array{});
+    model.probe_ignore_horizontal_support=true;
+
+    for (size_t type : targets) {
+        model.probe_target_type=type;
+        const auto started=chrono::steady_clock::now();
+        const auto deadline=started+chrono::duration_cast<chrono::steady_clock::duration>(
+            chrono::duration<double>(seconds));
+        bool interrupted=false;
+        uint64_t match_count=0;
+        auto found=model.placements(seed,match_count,deadline,&interrupted,nullptr,false,nullptr,
+                                    deadline,nullptr,nullptr);
+        stable_sort(found.begin(),found.end(),[&](const Tile& a,const Tile& b) {
+            return tuple{a.z,a.lo.x,a.lo.y,a.hi.x,a.hi.y}<tuple{b.z,b.lo.x,b.lo.y,b.hi.x,b.hi.y};
+        });
+        Json entry(Json::Object{});
+        entry["type_id"]=model.input.parts[type].id;
+        entry["remaining_quantity"]=remaining[type];
+        entry["match_count"]=static_cast<int64_t>(match_count);
+        entry["candidate_count"]=static_cast<int64_t>(found.size());
+        entry["interrupted"]=interrupted;
+        entry["elapsed_sec"]=chrono::duration<double>(chrono::steady_clock::now()-started).count();
+        Json top(Json::Array{});
+        const size_t shown=min<size_t>(found.size(),32);
+        for (size_t i=0;i<shown;++i) top.push_back(probe_tile_json(model,found[i]));
+        entry["top_candidates"]=move(top);
+        if (!found.empty()) {
+            Layout after=seed;
+            after.push_back(found.front());
+            entry["layout_after_first_candidate"]=model.encode(after);
+            entry["first_candidate"]=probe_tile_json(model,found.front());
+        }
+        result["candidates"].push_back(move(entry));
+    }
+    model.probe_target_type.reset();
+    model.probe_ignore_horizontal_support=false;
+    const string path=(fs::path(opts.output)/"probe_result.json").string();
+    write_text_atomic(path,json_dump(result,2));
+    cout<<"probe_seed_parts="<<seed.size()<<"\n";
+    for (const auto& entry : result.at("candidates").a())
+        cout<<"probe_type="<<entry.at("type_id").s()
+            <<" remaining="<<(int64_t)entry.at("remaining_quantity").n()
+            <<" candidates="<<(int64_t)entry.at("candidate_count").n()
+            <<" elapsed_sec="<<entry.at("elapsed_sec").n()<<"\n";
+    cout<<"probe_result="<<path<<"\n";
+    return 0;
+}
+
+
+static void write_probe_scad(const Model& model,const Layout& layout,const string& path) {
+    ostringstream o;
+    o<<"// Local layout probe preview. Generated by cavity-packer probe mode.\n";
+    o<<"ShowBox = true;\n";
+    o<<"if (ShowBox) %color([0.28,0.49,0.64,0.22]) translate([-.7,-.7,-.7]) cube(["
+     <<model.width+1.4<<","<<model.depth+1.4<<","
+     <<model.input.boxH+0.7<<"]);\n";
+    const array<const char*,8> colors={"#ca5c45","#326da2","#db9c30","#459984",
+                                      "#805cb1","#e1af62","#79ab49","#a65d8a"};
+    for (size_t i=0;i<layout.size();++i) {
+        const auto& tile=layout[i];
+        Json vertices(Json::Array{}),paths(Json::Array{});
+        auto add_ring=[&](const vector<Vec2>& ring) {
+            Json indices(Json::Array{});
+            for (Vec2 q : ring) {
+                indices.push_back(vertices.a().size());
+                vertices.push_back(Json::Array{q.x,q.y});
+            }
+            paths.push_back(move(indices));
+        };
+        add_ring(tile.poly().outer);
+        for (const auto& hole : tile.poly().holes) add_ring(hole);
+        o<<"color(\""<<colors[i%colors.size()]<<"\") translate([0,0,"<<tile.z
+         <<"]) linear_extrude("<<tile.height<<") polygon("<<json_dump(vertices,0)
+         <<","<<json_dump(paths,0)<<");\n";
+    }
+    write_text_atomic(path,o.str());
+}
+
+static vector<Tile> probe_candidates_for_type(Model& model,const Layout& layout,size_t type,
+                                              double seconds,uint64_t& matches,bool& interrupted) {
+    const auto started=chrono::steady_clock::now();
+    const auto deadline=started+chrono::duration_cast<chrono::steady_clock::duration>(
+        chrono::duration<double>(seconds));
+    model.probe_target_type=type;
+    matches=0;
+    interrupted=false;
+    auto found=model.placements(layout,matches,deadline,&interrupted,nullptr,false,nullptr,
+                                deadline,nullptr,nullptr);
+    stable_sort(found.begin(),found.end(),[&](const Tile& a,const Tile& b) {
+        return tuple{a.z,a.lo.x,a.lo.y,a.hi.x,a.hi.y}<tuple{b.z,b.lo.x,b.lo.y,b.hi.x,b.hi.y};
+    });
+    return found;
+}
+
+
+static optional<Layout> try_reinsert_two(Model& model,Layout base,
+        const Tile& a,const Tile& b,double seconds,size_t max_candidates,
+        Json& detail) {
+    array<Tile,2> order{a,b};
+    for (int reverse=0;reverse<2;++reverse) {
+        const Tile& first=order[reverse];
+        const Tile& second=order[1-reverse];
+        uint64_t first_matches=0,second_matches=0;
+        bool first_interrupted=false,second_interrupted=false;
+        auto first_candidates=probe_candidates_for_type(
+            model,base,first.type,seconds,first_matches,first_interrupted);
+        detail["first_type"]=model.input.parts[first.type].id;
+        detail["second_type"]=model.input.parts[second.type].id;
+        detail["first_candidate_count"]=static_cast<int64_t>(first_candidates.size());
+        detail["first_match_count"]=static_cast<int64_t>(first_matches);
+        detail["first_interrupted"]=first_interrupted;
+        if (first_candidates.empty()) continue;
+        const size_t first_trials=min<size_t>(first_candidates.size(),max_candidates);
+        for (size_t fi=0;fi<first_trials;++fi) {
+            Layout one=base;
+            one.push_back(first_candidates[fi]);
+            auto second_candidates=probe_candidates_for_type(
+                model,one,second.type,seconds,second_matches,second_interrupted);
+            detail["second_candidate_count"]=static_cast<int64_t>(second_candidates.size());
+            detail["second_match_count"]=static_cast<int64_t>(second_matches);
+            detail["second_interrupted"]=second_interrupted;
+            if (second_candidates.empty()) continue;
+            Layout repaired=one;
+            repaired.push_back(second_candidates.front());
+            detail["first_placement"]=probe_tile_json(model,first_candidates[fi]);
+            detail["second_placement"]=probe_tile_json(model,second_candidates.front());
+            return repaired;
+        }
+    }
+    return nullopt;
+}
+
+
+struct ProbeCandidateProducer {
+    PlacementCursor cursor;
+    bool initialized=false;
+    bool finished=false;
+    uint64_t batches=0;
+    uint64_t matches=0;
+    // Diagnostic-only.  Persists with the cursor across candidate batches.
+    PlacementDiagnostics diagnostics;
+};
+
+static size_t append_probe_candidate_batch(Model& model,const Layout& layout,size_t type,
+                                           ProbeCandidateProducer& producer,vector<Tile>& candidates,
+                                           chrono::steady_clock::time_point deadline,
+                                           double slice_seconds,bool& interrupted,uint64_t& batch_matches,
+                                           size_t max_add=0,const atomic<bool>* canceled=nullptr,
+                                           bool force_unlimited=false) {
+    if (producer.finished) { interrupted=false; batch_matches=0; return 0; }
+    model.probe_target_type=type;
+    if (!producer.initialized) {
+        producer.cursor=PlacementCursor{};
+        producer.cursor.single_type=true;
+        producer.cursor.after[0]=model.part_priority[type];
+        producer.cursor.at_type_start=true;
+        producer.initialized=true;
+    }
+    const auto now=chrono::steady_clock::now();
+    // slice_seconds <= 0 means "no wall-clock quantum": candidate generation
+    // runs until the producer finishes or an explicit global interrupt/checkpoint
+    // signal is observed.
+    const auto slice_end=slice_seconds>0.0
+        ? min(deadline,now+chrono::duration_cast<chrono::steady_clock::duration>(
+              chrono::duration<double>(slice_seconds)))
+        : deadline;
+    const bool saved_batch_by_part=model.batch_by_part;
+    const bool saved_lazy_reuse=model.lazy_reuse_workspace;
+    const size_t saved_lazy_batch=model.lazy_batch;
+    model.batch_by_part=false;
+    model.lazy_reuse_workspace=true;
+    // A caller-provided cap makes this helper usable for MRV counting: the
+    // generator pauses after at most max_add accepted candidates and the
+    // persistent cursor can continue later.  max_add=0 keeps the historical
+    // unlimited append-only behavior.
+    if (max_add) model.lazy_batch=max_add;
+    else if (force_unlimited) model.lazy_batch=0;
+    interrupted=false;
+    batch_matches=0;
+    const size_t before=candidates.size();
+    auto added=model.placements(layout,batch_matches,deadline,&interrupted,canceled,false,
+                                &producer.cursor,slice_end,nullptr,nullptr,&producer.diagnostics);
+    model.batch_by_part=saved_batch_by_part;
+    model.lazy_reuse_workspace=saved_lazy_reuse;
+    model.lazy_batch=saved_lazy_batch;
+    producer.matches+=batch_matches;
+    ++producer.batches;
+    candidates.insert(candidates.end(),make_move_iterator(added.begin()),make_move_iterator(added.end()));
+    if (producer.cursor.finished) producer.finished=true;
+    return candidates.size()-before;
+}
+
+static int probe_repair(Model& model,const CliOptions& opts) {
+    vector<int> remaining;
+    Layout seed=load_partial_seed_layout(model,opts.probe_seed,remaining);
+    vector<size_t> missing;
+    for (size_t type=0;type<remaining.size();++type) if (remaining[type]>0) missing.push_back(type);
+    if (missing.empty()) throw runtime_error("INVALID: probe seed already contains the full inventory");
+    size_t target=missing.front();
+    if (!opts.probe_type.empty()) {
+        const auto entry=find_if(model.input.parts.begin(),model.input.parts.end(),
+            [&](const auto& part) {return part.id==opts.probe_type;});
+        if (entry==model.input.parts.end()) throw runtime_error("INVALID: unknown --probe-type "+opts.probe_type);
+        target=static_cast<size_t>(entry-model.input.parts.begin());
+        if (remaining[target]<=0) throw runtime_error("INVALID: --probe-type is already fully placed in seed");
+    } else {
+        stable_sort(missing.begin(),missing.end(),[&](size_t a,size_t b) {
+            const double va=type_volume(model,a),vb=type_volume(model,b);
+            if (va!=vb) return va>vb;
+            return model.input.parts[a].id<model.input.parts[b].id;
+        });
+        target=missing.front();
+    }
+    const double slice_seconds=opts.probe_seconds.value_or(0.5);
+    if (!(slice_seconds>0 && slice_seconds<=3600.0))
+        throw runtime_error("INVALID: --probe-seconds must be in (0,3600]");
+    model.probe_ignore_horizontal_support=true;
+    const string target_id=model.input.parts[target].id;
+    uint64_t direct_matches=0;
+    bool direct_interrupted=false;
+    auto direct=probe_candidates_for_type(model,seed,target,slice_seconds,direct_matches,direct_interrupted);
+    Json result(Json::Object{});
+    result["schema"]="face-tiling-probe-repair/v1";
+    result["seed_file"]=opts.probe_seed;
+    result["seed_parts"]=static_cast<int64_t>(seed.size());
+    result["target_type"]=target_id;
+    result["target_remaining"]=remaining[target];
+    result["direct_candidate_count"]=static_cast<int64_t>(direct.size());
+    result["direct_match_count"]=static_cast<int64_t>(direct_matches);
+    result["direct_interrupted"]=direct_interrupted;
+    result["support_constraint"]="ignored during candidate generation; exact collision and bounds left in the model";
+    result["release_limit"]=static_cast<int64_t>(opts.probe_release.value_or(0));
+    result["attempts"]=Json(Json::Array{});
+
+    // Direct placement into the fixed seed.
+    if (!direct.empty()) {
+        model.probe_target_type.reset();
+        model.probe_ignore_horizontal_support=false;
+        Json out=result;
+        out["repair_kind"]="direct";
+        out["target_placement"]=probe_tile_json(model,direct.front());
+        Layout after=seed; after.push_back(direct.front());
+        out["layout"]=model.encode(after);
+        write_text_atomic((fs::path(opts.output)/"probe_repair_result.json").string(),json_dump(out,2));
+        write_probe_scad(model,after,(fs::path(opts.output)/"probe_preview.scad").string());
+        cout<<"probe_repair=direct target="<<target_id<<" candidates="<<direct.size()<<"\n";
+        return 0;
+    }
+
+    const size_t release_limit=opts.probe_release.value_or(1);
+    if (release_limit<1 || release_limit>8) throw runtime_error("INVALID: --probe-release must be in [1,8]");
+    if (release_limit>=2) {
+        const size_t max_candidates=4;
+        uint64_t pair_index=0;
+        for (size_t i=0;i<seed.size();++i) for (size_t j=i+1;j<seed.size();++j) {
+            ++pair_index;
+            Layout reduced=seed;
+            Tile a=reduced[j]; reduced.erase(reduced.begin()+static_cast<ptrdiff_t>(j));
+            Tile b=reduced[i]; reduced.erase(reduced.begin()+static_cast<ptrdiff_t>(i));
+            uint64_t target_matches=0;
+            bool target_interrupted=false;
+            auto target_candidates=probe_candidates_for_type(
+                model,reduced,target,slice_seconds,target_matches,target_interrupted);
+            if (pair_index%50==0)
+                cout<<"probe_pair_scan="<<pair_index<<" released="<<model.input.parts[a.type].id
+                    <<"+"<<model.input.parts[b.type].id
+                    <<" target_candidates="<<target_candidates.size()<<endl;
+            if (target_candidates.empty()) continue;
+            const size_t target_trials=min<size_t>(target_candidates.size(),max_candidates);
+            for (size_t ti=0;ti<target_trials;++ti) {
+                Layout with_target=reduced;
+                with_target.push_back(target_candidates[ti]);
+                Json detail(Json::Object{});
+                detail["released_a"]=model.input.parts[a.type].id;
+                detail["released_b"]=model.input.parts[b.type].id;
+                detail["target_candidate_count"]=static_cast<int64_t>(target_candidates.size());
+                detail["target_match_count"]=static_cast<int64_t>(target_matches);
+                detail["target_placement"]=probe_tile_json(model,target_candidates[ti]);
+                if (auto repaired=try_reinsert_two(model,with_target,a,b,slice_seconds,max_candidates,detail)) {
+                    result["repair_kind"]="pair_release_reinsert";
+                    result["released_a"]=model.input.parts[a.type].id;
+                    result["released_b"]=model.input.parts[b.type].id;
+                    result["target_placement"]=probe_tile_json(model,target_candidates[ti]);
+                    result["attempts"].push_back(move(detail));
+                    result["layout"]=model.encode(*repaired);
+                    model.probe_target_type.reset();
+                    model.probe_ignore_horizontal_support=false;
+                    write_text_atomic((fs::path(opts.output)/"probe_repair_result.json").string(),json_dump(result,2));
+                    write_probe_scad(model,*repaired,(fs::path(opts.output)/"probe_preview.scad").string());
+                    cout<<"probe_repair=pair_release_reinsert target="<<target_id
+                        <<" moved="<<model.input.parts[a.type].id
+                        <<"+"<<model.input.parts[b.type].id<<"\n";
+                    return 0;
+                }
+                result["attempts"].push_back(move(detail));
+            }
+        }
+        model.probe_target_type.reset();
+        model.probe_ignore_horizontal_support=false;
+        result["repair_kind"]="none";
+        result["pair_scan_count"]=static_cast<int64_t>(pair_index);
+        write_text_atomic((fs::path(opts.output)/"probe_repair_result.json").string(),json_dump(result,2));
+        cout<<"probe_repair=none target="<<target_id<<" pair_scan="<<pair_index<<endl;
+        return 0;
+    }
+    // Single-release repair: release one existing placement at a time and ask
+    // the contact generator whether the target now has a candidate.  If yes,
+    // try to reinsert the released part into the resulting layout.
+    for (size_t i=0;i<seed.size();++i) {
+        Layout reduced=seed;
+        Tile removed=reduced[i];
+        reduced.erase(reduced.begin()+static_cast<ptrdiff_t>(i));
+        uint64_t target_matches=0;
+        bool target_interrupted=false;
+        auto target_candidates=probe_candidates_for_type(
+            model,reduced,target,slice_seconds,target_matches,target_interrupted);
+        Json attempt(Json::Object{});
+        attempt["released_index"]=static_cast<int64_t>(i);
+        attempt["released_type"]=model.input.parts[removed.type].id;
+        attempt["target_match_count"]=static_cast<int64_t>(target_matches);
+        attempt["target_interrupted"]=target_interrupted;
+        attempt["target_candidate_count"]=static_cast<int64_t>(target_candidates.size());
+        if (target_candidates.empty()) {
+            result["attempts"].push_back(move(attempt));
+            continue;
+        }
+        const size_t target_trials=min<size_t>(target_candidates.size(),8);
+        for (size_t ti=0;ti<target_trials;++ti) {
+            Layout with_target=reduced;
+            with_target.push_back(target_candidates[ti]);
+            uint64_t reinsert_matches=0;
+            bool reinsert_interrupted=false;
+            auto reinserted=probe_candidates_for_type(
+                model,with_target,removed.type,slice_seconds,reinsert_matches,reinsert_interrupted);
+            attempt["target_trial"]=static_cast<int64_t>(ti);
+            attempt["target_placement"]=probe_tile_json(model,target_candidates[ti]);
+            attempt["reinsert_match_count"]=static_cast<int64_t>(reinsert_matches);
+            attempt["reinsert_interrupted"]=reinsert_interrupted;
+            attempt["reinsert_candidate_count"]=static_cast<int64_t>(reinserted.size());
+            if (!reinserted.empty()) {
+                attempt["released_old_placement"]=probe_tile_json(model,removed);
+                attempt["released_new_placement"]=probe_tile_json(model,reinserted.front());
+                Layout repaired=with_target;
+                repaired.push_back(reinserted.front());
+                result["repair_kind"]="single_release_reinsert";
+                result["released_index"]=static_cast<int64_t>(i);
+                result["released_type"]=model.input.parts[removed.type].id;
+                result["target_placement"]=probe_tile_json(model,target_candidates[ti]);
+                result["released_new_placement"]=probe_tile_json(model,reinserted.front());
+                result["layout"]=model.encode(repaired);
+                result["attempts"].push_back(move(attempt));
+                model.probe_target_type.reset();
+                model.probe_ignore_horizontal_support=false;
+                write_text_atomic((fs::path(opts.output)/"probe_repair_result.json").string(),json_dump(result,2));
+                write_probe_scad(model,repaired,(fs::path(opts.output)/"probe_preview.scad").string());
+                cout<<"probe_repair=single_release_reinsert target="<<target_id
+                    <<" moved="<<model.input.parts[removed.type].id
+                    <<" target_candidates="<<target_candidates.size()
+                    <<" reinserted="<<reinserted.size()<<"\n";
+                return 0;
+            }
+        }
+        result["attempts"].push_back(move(attempt));
+    }
+    model.probe_target_type.reset();
+    model.probe_ignore_horizontal_support=false;
+    result["repair_kind"]="none";
+    write_text_atomic((fs::path(opts.output)/"probe_repair_result.json").string(),json_dump(result,2));
+    cout<<"probe_repair=none target="<<target_id<<" attempts="
+        <<static_cast<int64_t>(result.at("attempts").a().size())<<"\n";
+    return 0;
+}
+
+
+static int backtrack_seed_search(Model& model,const CliOptions& opts) {
+    vector<int> remaining;
+    Layout seed=load_partial_seed_layout(model,opts.backtrack_seed,remaining);
+    const double total_seconds=opts.backtrack_seconds.value_or(30.0);
+    if (!(total_seconds>0 && total_seconds<=3600.0))
+        throw runtime_error("INVALID: --backtrack-seconds must be in (0,3600]");
+    const auto started=chrono::steady_clock::now();
+    const auto deadline=started+chrono::duration_cast<chrono::steady_clock::duration>(
+        chrono::duration<double>(total_seconds));
+
+    struct Variable {
+        size_t type=0;
+        bool released_existing=false;
+        string source;
+    };
+    vector<Variable> variables;
+    vector<string> requested_targets=opts.backtrack_targets;
+    if (requested_targets.empty()) {
+        vector<size_t> missing;
+        for (size_t type=0;type<remaining.size();++type) if (remaining[type]>0) missing.push_back(type);
+        if (missing.empty()) throw runtime_error("INVALID: backtrack seed already contains full inventory");
+        stable_sort(missing.begin(),missing.end(),[&](size_t a,size_t b) {
+            const double va=type_volume(model,a),vb=type_volume(model,b);
+            if (va!=vb) return va>vb;
+            return model.input.parts[a].id<model.input.parts[b].id;
+        });
+        requested_targets.push_back(model.input.parts[missing.front()].id);
+    }
+    vector<int> target_planned(remaining.size(),0);
+    for (const string& id : requested_targets) {
+        const auto entry=find_if(model.input.parts.begin(),model.input.parts.end(),
+            [&](const auto& part) {return part.id==id;});
+        if (entry==model.input.parts.end()) throw runtime_error("INVALID: unknown --backtrack-target "+id);
+        const size_t type=static_cast<size_t>(entry-model.input.parts.begin());
+        if (remaining[type]<=target_planned[type])
+            throw runtime_error("INVALID: --backtrack-target quantity exceeded in seed: "+id);
+        ++target_planned[type];
+        variables.push_back({type,false,"target"});
+    }
+
+    Layout base=seed;
+    vector<Tile> released;
+    for (const string& id : opts.backtrack_release) {
+        const auto entry=find_if(model.input.parts.begin(),model.input.parts.end(),
+            [&](const auto& part) {return part.id==id;});
+        if (entry==model.input.parts.end()) throw runtime_error("INVALID: unknown --backtrack-release "+id);
+        const size_t type=static_cast<size_t>(entry-model.input.parts.begin());
+        auto pos=find_if(base.begin(),base.end(),[&](const Tile& tile) {return tile.type==type;});
+        if (pos==base.end()) throw runtime_error("INVALID: --backtrack-release type not present in seed: "+id);
+        released.push_back(*pos);
+        base.erase(pos);
+        variables.push_back({type,true,"released_existing"});
+    }
+    if (variables.size()>64) throw runtime_error("INVALID: too many backtrack variables");
+    if (released.size()>0) {
+        // The released part is no longer in the fixed base. Do not decrement
+        // remaining here: it is handled by the candidate generator when the
+        // variable is assigned.
+    }
+
+    struct SearchStats {
+        uint64_t nodes=0, candidate_generation_calls=0, candidate_trials=0;
+        uint64_t backtracks=0, candidate_generation_interrupted=0;
+        uint64_t candidate_lists_created=0, candidate_frames_created=0;
+        uint64_t candidate_frames_exhausted=0, candidate_list_entries=0;
+        uint64_t candidate_batches=0;
+        size_t max_depth=0, max_candidate_list_size=0;
+    } stats;
+    Layout current=base;
+    Layout best_partial=base;
+    bool timed_out=false;
+    Json trace(Json::Array{});
+    auto remaining_time_seconds=[&] {
+        return chrono::duration<double>(deadline-chrono::steady_clock::now()).count();
+    };
+    const size_t total_candidate_cap=opts.backtrack_max_candidates.value_or(0);
+
+    // One frame is one choice point.  candidates is append-only and next is
+    // the tested-pose cursor.  The producer cursor lets us resume generating
+    // more candidates later without discarding any already produced poses.
+    struct Frame {
+        size_t depth=0;
+        vector<Tile> candidates;
+        size_t next=0;
+        ProbeCandidateProducer producer;
+        bool initialized=false;
+    };
+    vector<Frame> frames;
+    frames.emplace_back();
+    bool found=false;
+    auto next_progress=started+chrono::seconds(15);
+    model.probe_ignore_horizontal_support=true;
+    while (!frames.empty()) {
+        const auto now=chrono::steady_clock::now();
+        if (now>=deadline) { timed_out=true; break; }
+        if (now>=next_progress) {
+            cout<<"backtrack_progress seconds="<<chrono::duration<double>(now-started).count()
+                <<" variables="<<variables.size()
+                <<" current_parts="<<current.size()
+                <<" best_partial_parts="<<best_partial.size()
+                <<" frames="<<frames.size()
+                <<" candidate_trials="<<stats.candidate_trials
+                <<" candidate_batches="<<stats.candidate_batches
+                <<" backtracks="<<stats.backtracks
+                <<" current_depth="<<(frames.empty()?0:frames.back().depth)
+                <<"\n"<<flush;
+            next_progress=now+chrono::seconds(15);
+        }
+        Frame& frame=frames.back();
+        if (frame.depth>=variables.size()) { found=true; break; }
+        const auto& variable=variables[frame.depth];
+        if (!frame.initialized) {
+            frame.initialized=true;
+            ++stats.nodes;
+            ++stats.candidate_frames_created;
+            ++stats.candidate_lists_created;
+            stats.max_depth=max(stats.max_depth,frame.depth);
+        }
+        if (frame.next>=frame.candidates.size() && !frame.producer.finished) {
+            const double slice=min(0.5,max(0.02,remaining_time_seconds()));
+            bool interrupted=false;
+            uint64_t batch_matches=0;
+            ++stats.candidate_generation_calls;
+            ++stats.candidate_batches;
+            const size_t before=frame.candidates.size();
+            append_probe_candidate_batch(model,current,variable.type,frame.producer,
+                                         frame.candidates,deadline,slice,interrupted,batch_matches);
+            if (interrupted) ++stats.candidate_generation_interrupted;
+            stats.candidate_list_entries=frame.candidates.size();
+            stats.max_candidate_list_size=max(stats.max_candidate_list_size,frame.candidates.size());
+            Json node(Json::Object{});
+            node["depth"]=static_cast<int64_t>(frame.depth);
+            node["type_id"]=model.input.parts[variable.type].id;
+            node["variable_kind"]=variable.source;
+            node["batch_index"]=static_cast<int64_t>(frame.producer.batches);
+            node["batch_added"]=static_cast<int64_t>(frame.candidates.size()-before);
+            node["candidate_count_so_far"]=static_cast<int64_t>(frame.candidates.size());
+            node["match_count"]=static_cast<int64_t>(batch_matches);
+            node["interrupted"]=interrupted;
+            node["producer_finished"]=frame.producer.finished;
+            trace.push_back(node);
+            if (total_candidate_cap && frame.candidates.size()>total_candidate_cap) {
+                frame.candidates.erase(frame.candidates.begin()+static_cast<ptrdiff_t>(total_candidate_cap),
+                                       frame.candidates.end());
+            }
+        }
+        if (frame.next<frame.candidates.size()) {
+            Tile candidate=frame.candidates[frame.next++];
+            current.push_back(move(candidate));
+            ++stats.candidate_trials;
+            if (current.size()>best_partial.size()) best_partial=current;
+            if (frame.depth+1>=variables.size()) { found=true; break; }
+            Frame child;
+            child.depth=frame.depth+1;
+            frames.push_back(move(child));
+            continue;
+        }
+        if (!frame.producer.finished) continue;  // produce another batch
+        ++stats.candidate_frames_exhausted;
+        const size_t depth=frame.depth;
+        frames.pop_back();
+        ++stats.backtracks;
+        if (!frames.empty() && depth>0) current.pop_back();
+    }
+    model.probe_target_type.reset();
+    model.probe_ignore_horizontal_support=false;
+
+    Json result(Json::Object{});
+    result["schema"]="face-tiling-backtrack/v1";
+    result["seed_file"]=opts.backtrack_seed;
+    result["seed_parts"]=static_cast<int64_t>(seed.size());
+    result["fixed_parts"]=static_cast<int64_t>(base.size());
+    result["variables"]=Json(Json::Array{});
+    for (const auto& variable : variables) {
+        Json v(Json::Object{});
+        v["type_id"]=model.input.parts[variable.type].id;
+        v["kind"]=variable.source;
+        result["variables"].push_back(move(v));
+    }
+    result["found"]=found;
+    result["timed_out"]=timed_out;
+    result["elapsed_sec"]=chrono::duration<double>(chrono::steady_clock::now()-started).count();
+    result["statistics"]=Json(Json::Object{
+        {"nodes",static_cast<int64_t>(stats.nodes)},
+        {"candidate_generation_calls",static_cast<int64_t>(stats.candidate_generation_calls)},
+        {"candidate_trials",static_cast<int64_t>(stats.candidate_trials)},
+        {"backtracks",static_cast<int64_t>(stats.backtracks)},
+        {"candidate_generation_interrupted",static_cast<int64_t>(stats.candidate_generation_interrupted)},
+        {"candidate_lists_created",static_cast<int64_t>(stats.candidate_lists_created)},
+        {"candidate_frames_created",static_cast<int64_t>(stats.candidate_frames_created)},
+        {"candidate_frames_exhausted",static_cast<int64_t>(stats.candidate_frames_exhausted)},
+        {"candidate_list_entries",static_cast<int64_t>(stats.candidate_list_entries)},
+        {"candidate_batches",static_cast<int64_t>(stats.candidate_batches)},
+        {"total_candidate_cap",static_cast<int64_t>(total_candidate_cap)},
+        {"max_candidate_list_size",static_cast<int64_t>(stats.max_candidate_list_size)},
+        {"best_partial_parts",static_cast<int64_t>(best_partial.size())},
+        {"max_depth",static_cast<int64_t>(stats.max_depth)}});
+    result["search_trace"]=move(trace);
+    if (found) {
+        result["layout"]=model.encode(current);
+        write_probe_scad(model,current,(fs::path(opts.output)/"backtrack_preview.scad").string());
+    } else {
+        result["best_partial_parts"]=static_cast<int64_t>(best_partial.size());
+        result["best_partial_layout"]=model.encode(best_partial);
+        write_probe_scad(model,best_partial,(fs::path(opts.output)/"backtrack_best_preview.scad").string());
+    }
+    write_text_atomic((fs::path(opts.output)/"backtrack_result.json").string(),json_dump(result,2));
+    cout<<"backtrack_found="<<(found?"yes":"no")
+        <<" seed_parts="<<seed.size()
+        <<" fixed_parts="<<base.size()
+        <<" variables="<<variables.size()
+        <<" nodes="<<stats.nodes
+        <<" candidate_trials="<<stats.candidate_trials
+        <<" backtracks="<<stats.backtracks
+        <<" best_partial_parts="<<best_partial.size()
+        <<" elapsed_sec="<<result.at("elapsed_sec").n()<<"\n";
+    if (found) {
+        for (const auto& v : variables)
+            cout<<"backtrack_variable="<<v.source<<":"<<model.input.parts[v.type].id<<"\n";
+    }
+    return 0;
+}
+
+static int hardest_first_search(Model& model,const Problem& pb,const CliOptions& opts) {
+    if (model.lazy_type_order.empty() || model.part_priority.empty())
+        throw runtime_error("UNSUPPORTED: --hardest-first requires input search geometric_packing=true "
+                            "(or another mode that initializes the persistent candidate cursor)");
+    SearchConfig cfg=pb.cfg;
+    apply_runtime_overrides(cfg,opts);
+    const double total_seconds=opts.hardest_first_seconds.value_or(cfg.time_budget_sec);
+    if (!(total_seconds>0 && total_seconds<=86400.0))
+        throw runtime_error("INVALID: --hardest-first-seconds must be in (0,86400]");
+    const size_t top_k=opts.hardest_first_top_k.value_or(4);
+    const size_t probe_cap=max<size_t>(1,opts.hardest_first_probe_candidates.value_or(16));
+    const size_t continuation_batch=max<size_t>(1,opts.hardest_first_batch.value_or(probe_cap));
+    const double probe_seconds=opts.hardest_first_probe_seconds.value_or(1.0);
+    if (!(probe_seconds>0 && probe_seconds<=3600.0))
+        throw runtime_error("INVALID: --hardest-first-probe-seconds must be in (0,3600]");
+    // 0 keeps the prototype's exhaustive append-only frame semantics.  A
+    // positive value is an explicitly heuristic anti-plateau safeguard: after
+    // that many child trials at one frame, the frame is treated as exhausted
+    // and the DFS returns to an earlier state.  No candidates are deleted.
+    const size_t max_trials_per_frame=opts.hardest_first_max_trials_per_frame.value_or(0);
+    const bool honor_phases=opts.hardest_first_honor_phases;
+
+    const auto started=chrono::steady_clock::now();
+    const auto deadline=started+chrono::duration_cast<chrono::steady_clock::duration>(
+        chrono::duration<double>(total_seconds));
+
+    size_t total_parts=0;
+    for (const auto& part : pb.parts) total_parts+=static_cast<size_t>(part.quantity);
+
+    struct DepthStat {
+        uint64_t selections=0,type_probes=0,zero_states=0,incomplete_states=0;
+        uint64_t candidate_trials=0,backtracks=0,candidate_batches=0;
+        uint64_t verification_failures=0;
+    };
+    struct TypeStat {
+        uint64_t probes=0,with_candidates=0,zero_finished=0,incomplete=0;
+        uint64_t cap_hits=0,selected=0;
+        uint64_t min_candidates=numeric_limits<uint64_t>::max();
+        PlacementDiagnostics diagnostics;
+    };
+    struct SearchStats {
+        uint64_t selections=0,type_probes=0,zero_type_evals=0;
+        uint64_t incomplete_selection_backtracks=0;
+        uint64_t candidate_trials=0,candidate_batches=0,backtracks=0;
+        uint64_t selected_types=0,frames_created=1;
+        uint64_t candidate_cap_hits=0,verification_failures=0,frame_trial_caps_hit=0;
+        size_t max_depth=0,best_partial_parts=0;
+        double probe_wall_sec=0,candidate_continuation_wall_sec=0;
+    } stats;
+    map<size_t,DepthStat> depth_stats;
+    map<size_t,TypeStat> type_stats;
+    Json zero_events(Json::Array{});
+    // Aggregated for every finished-zero probe, independent of the capped
+    // illustrative sample list above.  This is what makes late-depth failure
+    // reasons visible even after the first 512 zero events.
+    map<size_t,map<size_t,PlacementDiagnostics>> zero_rejections_by_depth_type;
+    map<size_t,map<size_t,uint64_t>> zero_probe_count_by_depth_type;
+    vector<Layout> best_history;
+    auto note_best=[&](const Layout& layout) {
+        if (layout.size()<stats.best_partial_parts) return;
+        if (layout.size()>stats.best_partial_parts) {
+            stats.best_partial_parts=layout.size();
+            best_history.clear();
+        }
+        if (best_history.size()<4) best_history.push_back(layout);
+        else best_history.back()=layout;
+    };
+
+    auto remaining_counts=[&](const Layout& layout) {
+        vector<int> remaining(pb.parts.size());
+        for (size_t i=0;i<remaining.size();++i) remaining[i]=pb.parts[i].quantity;
+        for (const auto& tile : layout)
+            if (tile.type<remaining.size()) --remaining[tile.type];
+        return remaining;
+    };
+    auto remaining_type_json=[&](const Layout& layout) {
+        auto remaining=remaining_counts(layout);
+        Json out(Json::Object{});
+        for (size_t t=0;t<remaining.size();++t) if (remaining[t]>0)
+            out[pb.parts[t].id]=static_cast<int64_t>(remaining[t]);
+        return out;
+    };
+    auto static_type_less=[&](size_t a,size_t b) {
+        const double va=type_volume(model,a),vb=type_volume(model,b);
+        if (abs(va-vb)>1e-9) return va>vb;
+        // Larger footprint/height breaks ties without becoming the primary
+        // dynamic signal.  The actual next-part choice below is candidate-count
+        // based, not static-score based.
+        auto longest=[&](size_t type) {
+            double value=0;
+            for (const auto& form : model.shapes[type])
+                for (Vec2 q : form.poly.outer)
+                    value=max(value,max(q.x,q.y));
+            return value;
+        };
+        const double la=longest(a),lb=longest(b);
+        if (abs(la-lb)>1e-9) return la>lb;
+        return pb.parts[a].id<pb.parts[b].id;
+    };
+
+    // One type probe keeps the same append-only producer cursor and its
+    // already-accepted candidates.  It stops early only at probe_cap; if there
+    // are zero candidates it keeps scanning until enumeration finishes or the
+    // per-type wall budget is exhausted.
+    struct ProbeResult {
+        size_t type=0;
+        ProbeCandidateProducer producer;
+        vector<Tile> candidates;
+        bool cap_hit=false;
+        bool incomplete=false;
+        bool interrupted=false;
+        uint64_t batches=0,matches=0;
+        double elapsed_sec=0;
+        PlacementDiagnostics diagnostics;
+    };
+    // The active DFS state.  Probes and frame continuations all use this exact
+    // layout so a persisted cursor is always resumed against its original state.
+    Layout current_layout;
+    auto probe_type=[&](size_t type,size_t depth) {
+        ProbeResult out;
+        out.type=type;
+        const auto probe_started=chrono::steady_clock::now();
+        const auto local_deadline=min(deadline,probe_started+
+            chrono::duration_cast<chrono::steady_clock::duration>(chrono::duration<double>(probe_seconds)));
+        while (true) {
+            if (out.candidates.size()>=probe_cap) {out.cap_hit=true;break;}
+            if (out.producer.finished) break;
+            const auto now=chrono::steady_clock::now();
+            if (now>=local_deadline || now>=deadline) {out.incomplete=true;break;}
+            const double remaining=chrono::duration<double>(
+                min(local_deadline,deadline)-now).count();
+            const double slice=min(0.5,max(0.01,remaining));
+            bool interrupted=false;
+            uint64_t batch_matches=0;
+            const size_t before=out.candidates.size();
+            const size_t cap_left=probe_cap-before;
+            const size_t added=append_probe_candidate_batch(
+                model,current_layout,type,out.producer,out.candidates,deadline,slice,
+                interrupted,batch_matches,cap_left);
+            ++out.batches;
+            stats.probe_wall_sec+=chrono::duration<double>(
+                chrono::steady_clock::now()-now).count();
+            out.interrupted|=interrupted;
+            out.matches+=batch_matches;
+            if (out.candidates.size()>=probe_cap) {out.cap_hit=true;break;}
+            if (out.producer.finished) break;
+            if (added==0 && !interrupted) {
+                // No accepted candidate and no resumable progress in this call.
+                // Do not spin; classify the probe as incomplete.
+                out.incomplete=true;
+                break;
+            }
+        }
+        model.probe_target_type.reset();
+        out.elapsed_sec=chrono::duration<double>(
+            chrono::steady_clock::now()-probe_started).count();
+        auto& ts=type_stats[type];
+        ++ts.probes;
+        out.diagnostics=out.producer.diagnostics;
+        ts.diagnostics.merge(out.diagnostics);
+        if (!out.candidates.empty()) {
+            ++ts.with_candidates;
+            ts.min_candidates=min<uint64_t>(ts.min_candidates,out.candidates.size());
+        } else if (out.producer.finished) {
+            ++ts.zero_finished;
+        } else {
+            ++ts.incomplete;
+        }
+        if (out.cap_hit) {++ts.cap_hits;++stats.candidate_cap_hits;}
+        return out;
+    };
+
+    struct SelectionResult {
+        bool ok=false,dead=false,timed_out=false;
+        size_t type=0;
+        ProbeCandidateProducer producer;
+        vector<Tile> candidates;
+        string reason;
+        size_t probed_types=0;
+    };
+    auto choose_next=[&](size_t depth) {
+        SelectionResult out;
+        ++stats.selections;
+        ++depth_stats[depth].selections;
+        struct RemainingType { size_t type; int phase; };
+        vector<RemainingType> remaining;
+        auto counts=remaining_counts(current_layout);
+        int current_phase=3;
+        for (size_t t=0;t<counts.size();++t) if (counts[t]>0)
+            current_phase=min(current_phase,pb.parts[t].phase);
+        for (size_t t=0;t<counts.size();++t) {
+            if (counts[t]<=0) continue;
+            if (honor_phases && pb.parts[t].phase!=current_phase) continue;
+            remaining.push_back({t,pb.parts[t].phase});
+        }
+        if (remaining.empty()) {
+            out.dead=true;
+            out.reason="all_remaining_empty";
+            return out;
+        }
+        stable_sort(remaining.begin(),remaining.end(),[&](const RemainingType&a,const RemainingType&b) {
+            return static_type_less(a.type,b.type);
+        });
+        size_t start=0;
+        struct CandidateProbe { ProbeResult probe; size_t static_index=0; };
+        vector<CandidateProbe> truncated_positive;
+        auto select_min=[&](vector<CandidateProbe>& candidates,const string& reason) {
+            size_t best=0;
+            uint64_t best_count=candidates[0].probe.candidates.size();
+            for (size_t i=1;i<candidates.size();++i) {
+                const uint64_t count=candidates[i].probe.candidates.size();
+                if (count<best_count) {best=i;best_count=count;}
+            }
+            out.ok=true;
+            out.type=candidates[best].probe.type;
+            ++type_stats[out.type].selected;
+            ++stats.selected_types;
+            out.candidates=move(candidates[best].probe.candidates);
+            out.producer=move(candidates[best].probe.producer);
+            out.reason=reason;
+        };
+        while (start<remaining.size()) {
+            if (chrono::steady_clock::now()>=deadline) {
+                out.timed_out=true;
+                out.reason="deadline_during_type_selection";
+                return out;
+            }
+            const size_t batch=top_k==0 ? remaining.size() : min(remaining.size(),start+top_k);
+            vector<CandidateProbe> exact_positive;
+            size_t finished_zero_probes=0;
+            size_t incomplete_probes=0;
+            for (size_t i=start;i<batch;++i) {
+                if (chrono::steady_clock::now()>=deadline) {
+                    out.timed_out=true;
+                    out.reason="deadline_during_type_probe";
+                    return out;
+                }
+                ProbeResult pr=probe_type(remaining[i].type,depth);
+                ++out.probed_types;
+                ++stats.type_probes;
+                ++depth_stats[depth].type_probes;
+                if (pr.producer.finished && pr.candidates.empty()) {
+                    // This item is zero at the current state, but another
+                    // remaining item may be the correct next variable (and may
+                    // create the support/contact that this item needs).  Only
+                    // select among nonzero domains; a whole-state backtrack
+                    // happens when no probed type supplies a nonzero domain.
+                    ++finished_zero_probes;
+                    ++stats.zero_type_evals;
+                    ++depth_stats[depth].zero_states;
+                    zero_rejections_by_depth_type[depth][pr.type].merge(pr.diagnostics);
+                    ++zero_probe_count_by_depth_type[depth][pr.type];
+                    if (zero_events.a().size()<512) {
+                        Json ev(Json::Object{});
+                        ev["depth"]=static_cast<int64_t>(depth);
+                        ev["type_id"]=pb.parts[pr.type].id;
+                        ev["batches"]=static_cast<int64_t>(pr.batches);
+                        ev["matches"]=static_cast<int64_t>(pr.matches);
+                        ev["elapsed_sec"]=pr.elapsed_sec;
+                        ev["kind"]="finished_zero";
+                        ev["placement_diagnostics"]=placement_diagnostics_json(pr.diagnostics,true);
+                        zero_events.push_back(move(ev));
+                    }
+                    continue;
+                }
+                if (!pr.candidates.empty()) {
+                    // A truncated domain count is only a lower bound.  Prefer
+                    // a fully enumerated finite domain as the MRV signal; this
+                    // prevents "cap=8" from masquerading as an exact count and
+                    // selecting a part with thousands of poses.
+                    if (pr.producer.finished) exact_positive.push_back({move(pr),i});
+                    else truncated_positive.push_back({move(pr),i});
+                } else if (pr.incomplete) ++incomplete_probes;
+            }
+            if (!exact_positive.empty()) {
+                select_min(exact_positive,"selected_min_exact_nonzero_candidates");
+                return out;
+            }
+            if (incomplete_probes) ++stats.incomplete_selection_backtracks;
+            start=batch;
+        }
+        if (!truncated_positive.empty()) {
+            select_min(truncated_positive,"selected_min_truncated_nonzero_candidates");
+            return out;
+        }
+        out.dead=true;
+        out.reason="no_nonzero_candidate_from_remaining_shortlist";
+        ++depth_stats[depth].incomplete_states;
+        return out;
+    };
+
+    auto exact_validate_layout=[&](const Layout& layout) {
+        Json v(Json::Object{});
+        bool ok=true;
+        string reason;
+        auto remaining=remaining_counts(layout);
+        for (size_t t=0;t<remaining.size();++t) {
+            if (remaining[t]>0) {ok=false;reason="missing type "+pb.parts[t].id;break;}
+            if (remaining[t]<0) {ok=false;reason="overused type "+pb.parts[t].id;break;}
+        }
+        Layout prior;
+        if (ok) {
+            prior.reserve(layout.size());
+            for (size_t i=0;i<layout.size();++i) {
+                const Tile& tile=layout[i];
+                // Model::fits() is the exact final geometry check: bounds,
+                // height, square-group constraints, support contact against
+                // earlier parts and exact polygon collision are all rechecked.
+                if (!model.fits(tile,prior,true)) {
+                    ok=false;
+                    reason="exact polygon/bounds/support verification failed at placement "+to_string(i+1)+
+                           " ("+pb.parts[tile.type].id+")";
+                    break;
+                }
+                prior.push_back(tile);
+            }
+        }
+        v["passed"]=ok;
+        v["reason"]=reason;
+        v["parts"]=static_cast<int64_t>(layout.size());
+        v["exact_polygon_bounds_and_collision_recheck"]=ok;
+        v["exact_horizontal_support_recheck"]=ok && model.require_horizontal_support;
+        v["horizontal_support_requirement"]=model.require_horizontal_support
+            ? "coplanar_prior_top_support_required"
+            : "disabled_by_search_config";
+        v["side_contact_constraint"]="enforced while generating each candidate from contact equations";
+        v["inventory_complete"]=ok;
+        v["height_mm"]=layout_height(layout);
+        return v;
+    };
+
+    struct Frame {
+        size_t depth=0;
+        bool initialized=false;
+        size_t type=0;
+        uint64_t trials=0;
+        ProbeCandidateProducer producer;
+        vector<Tile> candidates;
+        size_t next=0;
+    };
+    vector<Frame> frames;
+    frames.emplace_back();
+    Layout best_layout;
+    Layout found_layout;
+    bool found=false,timed_out=false;
+    auto next_progress=started+chrono::seconds(15);
+    model.probe_ignore_horizontal_support=true;
+
+    while (!frames.empty()) {
+        const auto now=chrono::steady_clock::now();
+        if (now>=deadline) {timed_out=true;break;}
+        if (now>=next_progress) {
+            cout<<"hardest_first_progress elapsed_sec="
+                <<chrono::duration<double>(now-started).count()
+                <<" placed="<<current_layout.size()
+                <<" best_partial="<<stats.best_partial_parts
+                <<" depth="<<frames.back().depth
+                <<" frames="<<frames.size()
+                <<" selections="<<stats.selections
+                <<" type_probes="<<stats.type_probes
+                <<" candidate_trials="<<stats.candidate_trials
+                <<" backtracks="<<stats.backtracks
+                <<" zero_evals="<<stats.zero_type_evals
+                <<" incomplete_selection_backtracks="<<stats.incomplete_selection_backtracks
+                <<"\n"<<flush;
+            next_progress=now+chrono::seconds(15);
+        }
+        if (current_layout.size()==total_parts) {
+            Json validation=exact_validate_layout(current_layout);
+            if (validation.at("passed").b()) {
+                found=true;
+                found_layout=current_layout;
+                note_best(current_layout);
+                best_layout=current_layout;
+                break;
+            }
+            ++stats.verification_failures;
+            ++depth_stats[frames.back().depth].verification_failures;
+            if (depth_stats[frames.back().depth].verification_failures<4)
+                cout<<"hardest_first_verification_failed depth="<<frames.back().depth
+                    <<" reason="<<validation.at("reason").s()<<"\n"<<flush;
+            // Treat an invalid complete layout as a dead branch and continue.
+            const size_t depth=frames.back().depth;
+            frames.pop_back();
+            ++stats.backtracks;
+            ++depth_stats[depth].backtracks;
+            if (depth>0) current_layout.pop_back();
+            continue;
+        }
+        Frame& frame=frames.back();
+        if (!frame.initialized) {
+            frame.depth=frames.size()-1;
+            SelectionResult selection=choose_next(frame.depth);
+            if (selection.timed_out) {timed_out=true;break;}
+            if (!selection.ok) {
+                // No candidate at this state.  Fail-first backtrack.
+                const size_t depth=frame.depth;
+                frames.pop_back();
+                ++stats.backtracks;
+                ++depth_stats[depth].backtracks;
+                if (depth>0) current_layout.pop_back();
+                continue;
+            }
+            frame.initialized=true;
+            frame.type=selection.type;
+            frame.producer=move(selection.producer);
+            frame.candidates=move(selection.candidates);
+            frame.next=0;
+            ++stats.frames_created;
+        }
+        if (max_trials_per_frame && frame.trials>=max_trials_per_frame) {
+            // Explicit anti-plateau heuristic: this frame has already spent its
+            // trial budget.  Return to an earlier candidate pose even though
+            // the persistent append-only producer is not exhausted.
+            ++stats.frame_trial_caps_hit;
+            const size_t depth=frame.depth;
+            frames.pop_back();
+            ++stats.backtracks;
+            ++depth_stats[depth].backtracks;
+            if (depth>0) current_layout.pop_back();
+            continue;
+        }
+        if (frame.next<frame.candidates.size()) {
+            Tile candidate=move(frame.candidates[frame.next++]);
+            ++frame.trials;
+            current_layout.push_back(move(candidate));
+            ++stats.candidate_trials;
+            stats.max_depth=max(stats.max_depth,current_layout.size());
+            ++depth_stats[frame.depth].candidate_trials;
+            note_best(current_layout);
+            Frame child;
+            child.depth=frame.depth+1;
+            frames.push_back(move(child));
+            continue;
+        }
+        // Candidate list is temporarily exhausted.  Continue the persistent
+        // producer rather than declaring the frame dead.  It is dead only when
+        // its cursor reports finished.
+        if (!frame.producer.finished) {
+            const auto batch_started=chrono::steady_clock::now();
+            const double remaining=chrono::duration<double>(deadline-batch_started).count();
+            if (remaining<=0) {timed_out=true;break;}
+            const double slice=min(0.5,max(0.01,remaining));
+            bool interrupted=false;
+            uint64_t batch_matches=0;
+            const size_t before=frame.candidates.size();
+            const size_t added=append_probe_candidate_batch(
+                model,current_layout,frame.type,frame.producer,frame.candidates,
+                deadline,slice,interrupted,batch_matches,continuation_batch);
+            ++stats.candidate_batches;
+            ++depth_stats[frame.depth].candidate_batches;
+            stats.candidate_continuation_wall_sec+=chrono::duration<double>(
+                chrono::steady_clock::now()-batch_started).count();
+            (void)added;
+            (void)interrupted;
+            if (frame.candidates.size()==before && !frame.producer.finished) {
+                // If the producer paused without accepting anything, the next
+                // loop iteration resumes from its persisted cursor.  Deadline
+                // is checked at the top.
+                continue;
+            }
+            continue;
+        }
+        const size_t depth=frame.depth;
+        frames.pop_back();
+        ++stats.backtracks;
+        ++depth_stats[depth].backtracks;
+        if (depth>0) current_layout.pop_back();
+    }
+    model.probe_target_type.reset();
+    model.probe_ignore_horizontal_support=false;
+
+    if (!found && !best_history.empty()) best_layout=best_history.back();
+    if (!found && best_layout.empty() && !current_layout.empty()) best_layout=current_layout;
+    const double elapsed=chrono::duration<double>(chrono::steady_clock::now()-started).count();
+
+    Json result(Json::Object{});
+    result["schema"]="face-tiling-hardest-first/v1";
+    result["mode"]="from_empty_dynamic_mrv_dfs";
+    result["input"]=pb.source_path;
+    result["found"]=found;
+    result["timed_out"]=timed_out;
+    result["elapsed_sec"]=elapsed;
+    result["total_parts"]=static_cast<int64_t>(total_parts);
+    result["best_partial_parts"]=static_cast<int64_t>(stats.best_partial_parts);
+    result["best_partial_remaining"]=remaining_type_json(best_layout);
+    result["configuration"]=Json(Json::Object{
+        {"total_seconds",total_seconds},
+        {"static_top_k",static_cast<int64_t>(top_k)},
+        {"probe_candidates_cap",static_cast<int64_t>(probe_cap)},
+        {"continuation_batch",static_cast<int64_t>(continuation_batch)},
+        {"per_type_probe_seconds",probe_seconds},
+        {"max_trials_per_frame",static_cast<int64_t>(max_trials_per_frame)},
+        {"phase_policy",honor_phases?"honor_public_fixed_adjustable_order":"dynamic_across_all_remaining_phases"},
+        {"static_rank","volume_desc_then_longest_polygon_extent"},
+        {"candidate_source","existing contact-equation generator with append-only PlacementCursor"},
+        {"candidate_rejection_diagnostics",true},
+        {"exact_cavity_proof_enabled",false}});
+    Json ds(Json::Object{});
+    for (const auto& [depth,st] : depth_stats) {
+        Json d(Json::Object{});
+        d["selections"]=static_cast<int64_t>(st.selections);
+        d["type_probes"]=static_cast<int64_t>(st.type_probes);
+        d["zero_states"]=static_cast<int64_t>(st.zero_states);
+        d["incomplete_states"]=static_cast<int64_t>(st.incomplete_states);
+        d["candidate_trials"]=static_cast<int64_t>(st.candidate_trials);
+        d["candidate_batches"]=static_cast<int64_t>(st.candidate_batches);
+        d["backtracks"]=static_cast<int64_t>(st.backtracks);
+        d["verification_failures"]=static_cast<int64_t>(st.verification_failures);
+        ds[to_string(depth)]=move(d);
+    }
+    Json ts(Json::Object{});
+    for (const auto& [type,st] : type_stats) {
+        Json t(Json::Object{});
+        t["probes"]=static_cast<int64_t>(st.probes);
+        t["with_candidates"]=static_cast<int64_t>(st.with_candidates);
+        t["zero_finished"]=static_cast<int64_t>(st.zero_finished);
+        t["incomplete"]=static_cast<int64_t>(st.incomplete);
+        t["cap_hits"]=static_cast<int64_t>(st.cap_hits);
+        t["selected"]=static_cast<int64_t>(st.selected);
+        t["min_candidates_seen"]=static_cast<int64_t>(
+            st.min_candidates==numeric_limits<uint64_t>::max()?0:st.min_candidates);
+        t["placement_diagnostics"]=placement_diagnostics_json(st.diagnostics,true);
+        ts[pb.parts[type].id]=move(t);
+    }
+    result["statistics"]=Json(Json::Object{
+        {"selections",static_cast<int64_t>(stats.selections)},
+        {"frames_created",static_cast<int64_t>(stats.frames_created)},
+        {"type_probes",static_cast<int64_t>(stats.type_probes)},
+        {"zero_type_evals",static_cast<int64_t>(stats.zero_type_evals)},
+        {"incomplete_selection_backtracks",static_cast<int64_t>(stats.incomplete_selection_backtracks)},
+        {"selected_types",static_cast<int64_t>(stats.selected_types)},
+        {"candidate_trials",static_cast<int64_t>(stats.candidate_trials)},
+        {"candidate_batches",static_cast<int64_t>(stats.candidate_batches)},
+        {"candidate_cap_hits",static_cast<int64_t>(stats.candidate_cap_hits)},
+        {"backtracks",static_cast<int64_t>(stats.backtracks)},
+        {"verification_failures",static_cast<int64_t>(stats.verification_failures)},
+        {"frame_trial_caps_hit",static_cast<int64_t>(stats.frame_trial_caps_hit)},
+        {"max_depth",static_cast<int64_t>(stats.max_depth)},
+        {"best_partial_parts",static_cast<int64_t>(stats.best_partial_parts)},
+        {"probe_wall_sec",stats.probe_wall_sec},
+        {"candidate_continuation_wall_sec",stats.candidate_continuation_wall_sec}});
+    result["depth_stats"]=move(ds);
+    Json zero_agg(Json::Array{});
+    for (const auto& [depth,by_type] : zero_rejections_by_depth_type) {
+        for (const auto& [type,diagnostics] : by_type) {
+            Json entry(Json::Object{});
+            entry["depth"]=static_cast<int64_t>(depth);
+            entry["type_id"]=pb.parts[type].id;
+            entry["zero_probe_count"]=static_cast<int64_t>(zero_probe_count_by_depth_type[depth][type]);
+            entry["placement_diagnostics"]=placement_diagnostics_json(diagnostics,false);
+            zero_agg.push_back(move(entry));
+        }
+    }
+    result["zero_rejections_by_depth_type"]=move(zero_agg);
+    result["type_probe_stats"]=move(ts);
+    result["zero_event_samples"]=move(zero_events);
+    result["best_partial_layout"]=model.encode(best_layout);
+    result["limitations"]=Json(Json::Array{
+        "Heuristic and incomplete: static top-K shortlist, candidate caps and per-type probe budgets can lose solutions.",
+        "A finished-zero candidate probe is used as a fail-first backtrack signal; an unplaced part might in principle be placeable after another part, so this is intentionally not an infeasibility proof.",
+        "No exact cavity proof or critical-events global three-line enumeration is used.",
+        "Complete layouts are rechecked with exact polygon bounds/collision/support; side-contact conditions are enforced by candidate generation."
+    });
+
+    auto poses_json=[&](const Layout& layout) {
+        Json poses(Json::Object{});
+        poses["schema"]="face-layout-poses/v1";
+        Json placements(Json::Array{});
+        for (const auto& tile : layout) placements.push_back(probe_tile_json(model,tile));
+        poses["placements"]=move(placements);
+        return poses;
+    };
+    const string result_path=(fs::path(opts.output)/"hardest_first_result.json").string();
+    if (found) {
+        Json validation=exact_validate_layout(found_layout);
+        result["validation"]=validation;
+        result["layout"]=model.encode(found_layout);
+        write_text_atomic((fs::path(opts.output)/"hardest_first_poses.json").string(),
+                          json_dump(poses_json(found_layout),2));
+        write_probe_scad(model,found_layout,(fs::path(opts.output)/"hardest_first_preview.scad").string());
+        result["poses_file"]=(fs::path(opts.output)/"hardest_first_poses.json").string();
+    } else {
+        result["validation"]=Json(Json::Object{{"passed",false},
+            {"reason","no complete verified layout found within this heuristic search budget"}});
+        write_text_atomic((fs::path(opts.output)/"hardest_first_best_poses.json").string(),
+                          json_dump(poses_json(best_layout),2));
+        write_probe_scad(model,best_layout,(fs::path(opts.output)/"hardest_first_best_preview.scad").string());
+    }
+    write_text_atomic(result_path,json_dump(result,2));
+    cout<<"hardest_first_found="<<(found?"yes":"no")
+        <<" timed_out="<<(timed_out?"yes":"no")
+        <<" placed="<<(found?found_layout.size():best_layout.size())
+        <<" total="<<total_parts
+        <<" selections="<<stats.selections
+        <<" type_probes="<<stats.type_probes
+        <<" candidate_trials="<<stats.candidate_trials
+        <<" backtracks="<<stats.backtracks
+        <<" zero_evals="<<stats.zero_type_evals
+        <<" incomplete_backtracks="<<stats.incomplete_selection_backtracks
+        <<" elapsed_sec="<<elapsed<<"\n";
+    cout<<"hardest_first_result="<<result_path<<"\n";
+    return 0;
+}
+
+
+// ---------------------------------------------------------------------------
+// Static-order, type-branch hardest-first DFS.
+//
+// This is the scheduling model requested for the product prototype:
+//   * static difficulty is computed once per type and sorted once;
+//   * at each state, remaining types are considered in that cached order;
+//   * trying a type is the feasibility check; there is no separate "is the
+//     remaining cavity big enough" proof phase;
+//   * if type P cannot produce a candidate, or all tested P poses lead to dead
+//     subtrees, only the P-as-next branch is pruned.  P stays in the inventory
+//     and will be seen again in the child state after another type is placed;
+//   * when every type branch at a state fails, only then does the state
+//     backtrack.
+//
+// Candidate generation has per-type generation/trial budgets.  A branch that
+// hits a budget is still heuristic, not a proof that P or the state is
+// geometrically impossible.
+static int hardest_first_branching_search(Model& model,const Problem& pb,const CliOptions& opts) {
+    if (model.lazy_type_order.empty() || model.part_priority.empty())
+        throw runtime_error("UNSUPPORTED: --hardest-first requires input search geometric_packing=true "
+                            "(or another mode that initializes the persistent candidate cursor)");
+    SearchConfig cfg=pb.cfg;
+    apply_runtime_overrides(cfg,opts);
+    const double total_seconds=opts.hardest_first_seconds.value_or(cfg.time_budget_sec);
+    if (!(total_seconds>0 && total_seconds<=86400.0))
+        throw runtime_error("INVALID: --hardest-first-seconds must be in (0,86400]");
+    const size_t candidate_batch=max<size_t>(1,
+        opts.hardest_first_batch.value_or(opts.hardest_first_probe_candidates.value_or(8)));
+    const double per_type_generation_seconds=opts.hardest_first_probe_seconds.value_or(1.0);
+    if (!(per_type_generation_seconds>0 && per_type_generation_seconds<=3600.0))
+        throw runtime_error("INVALID: --hardest-first-probe-seconds must be in (0,3600]");
+    const double progress_every_sec=opts.hardest_first_progress_every_sec.value_or(10.0);
+    if (!(progress_every_sec>0 && progress_every_sec<=3600.0))
+        throw runtime_error("INVALID: --hardest-first-progress-every-sec must be in (0,3600]");
+    const size_t max_candidate_trials_per_type=opts.hardest_first_max_trials_per_frame.value_or(0);
+    const bool honor_phases=opts.hardest_first_honor_phases;
+    const bool dynamic_branch_order=opts.hardest_first_dynamic_branch_order;
+    const size_t prefetch_candidate_cap=dynamic_branch_order
+        ? max<size_t>(candidate_batch,opts.hardest_first_probe_candidates.value_or(candidate_batch))
+        : candidate_batch;
+    const uint64_t candidate_order_seed=static_cast<uint64_t>(max(0.0,
+        floor(cfg.extra.at("candidate_order_seed").n(0))));
+    // Configurable static rank weights.  They influence only the cached type
+    // order, never candidate legality or backtracking correctness.
+    const double weight_area=cfg.extra.at("difficulty_weight_area").n(0.50);
+    const double weight_concavity=cfg.extra.at("difficulty_weight_concavity").n(0.20);
+    const double weight_slenderness=cfg.extra.at("difficulty_weight_slenderness").n(0.20);
+    const double weight_height=cfg.extra.at("difficulty_weight_height").n(0.10);
+    const double weight_public_board=cfg.extra.at("difficulty_weight_public_board").n(0.0);
+    const double weight_group=cfg.extra.at("difficulty_weight_group").n(0.0);
+    const array<double,6> difficulty_weights{
+        weight_area,weight_concavity,weight_slenderness,weight_height,
+        weight_public_board,weight_group};
+    for (double weight : difficulty_weights)
+        if (!(weight>=0.0 && std::isfinite(weight)))
+            throw runtime_error("INVALID: difficulty weights must be finite and nonnegative");
+
+    const auto started=chrono::steady_clock::now();
+    const auto deadline=started+chrono::duration_cast<chrono::steady_clock::duration>(
+        chrono::duration<double>(total_seconds));
+
+    size_t total_parts=0;
+    for (const auto& part : pb.parts) total_parts+=static_cast<size_t>(part.quantity);
+
+    // Load the optional warm-start seed.  A seed is only a diagnostic warm
+    // start; the product mode still starts from the empty box by default.
+    Layout current_layout;
+    vector<int> remaining;
+    if (!opts.hardest_first_seed.empty()) {
+        current_layout=load_partial_seed_layout(model,opts.hardest_first_seed,remaining);
+        if (current_layout.size()>=total_parts)
+            throw runtime_error("INVALID: --hardest-first-seed already contains a complete inventory");
+    } else {
+        remaining.resize(pb.parts.size());
+        for (size_t t=0;t<remaining.size();++t) remaining[t]=pb.parts[t].quantity;
+    }
+    size_t initial_seed_parts=current_layout.size();
+    Layout best_layout=current_layout;
+    Layout found_layout;
+    double accumulated_elapsed_sec=0;
+    bool resumed=false;
+
+    // -----------------------------------------------------------------------
+    // Static difficulty: compute once, sort once, cache forever.
+    // Score is intentionally only the input geometry + fixed box.  No current
+    // free-space/candidate-count term is allowed here.
+    // -----------------------------------------------------------------------
+    auto convex_hull=[](vector<Vec2> points) {
+        sort(points.begin(),points.end(),[](Vec2 a,Vec2 b) {
+            if (a.x!=b.x) return a.x<b.x;
+            return a.y<b.y;
+        });
+        vector<Vec2> unique_points;
+        for (Vec2 p : points)
+            if (unique_points.empty() || dist2(unique_points.back(),p)>1e-9)
+                unique_points.push_back(p);
+        if (unique_points.size()<=1) return unique_points;
+        vector<Vec2> lower;
+        for (Vec2 p : unique_points) {
+            while (lower.size()>=2 &&
+                   cross2(lower.back()-lower[lower.size()-2],p-lower.back())<=1e-12)
+                lower.pop_back();
+            lower.push_back(p);
+        }
+        vector<Vec2> upper;
+        for (auto it=unique_points.rbegin();it!=unique_points.rend();++it) {
+            Vec2 p=*it;
+            while (upper.size()>=2 &&
+                   cross2(upper.back()-upper[upper.size()-2],p-upper.back())<=1e-12)
+                upper.pop_back();
+            upper.push_back(p);
+        }
+        lower.pop_back();
+        upper.pop_back();
+        lower.insert(lower.end(),upper.begin(),upper.end());
+        return lower;
+    };
+    struct StaticTypeInfo {
+        size_t type=0;
+        double score=0,area_ratio=0,concavity=0,slenderness=0,height_ratio=0,volume=0;
+    };
+    vector<StaticTypeInfo> static_info;
+    for (size_t t=0;t<pb.parts.size();++t) {
+        const auto& shape=pb.parts[t].versions.front().shape;
+        const Poly& base=shape.base_poly;
+        const double area=poly_area_abs(base);
+        vector<Vec2> hull=convex_hull(base.outer);
+        const double hull_area=hull.size()>=3 ? fabs(signed_area(hull)) : area;
+        const double concavity=hull_area>1e-9 ? max(0.0,1.0-area/hull_area) : 0.0;
+        double min_width=numeric_limits<double>::infinity();
+        for (size_t i=0;i<hull.size();++i) {
+            Vec2 a=hull[i],b=hull[(i+1)%hull.size()];
+            Vec2 edge=b-a;
+            double elen=len2(edge);
+            if (elen<=1e-9) continue;
+            Vec2 normal=perp_left(edge)/elen;
+            double lo=numeric_limits<double>::infinity(),hi=-lo;
+            for (Vec2 q : hull) {
+                double v=dot2(normal,q);
+                lo=min(lo,v); hi=max(hi,v);
+            }
+            min_width=min(min_width,hi-lo);
+        }
+        double diameter=0;
+        for (size_t i=0;i<hull.size();++i)
+            for (size_t j=i+1;j<hull.size();++j)
+                diameter=max(diameter,dist2(hull[i],hull[j]));
+        const double slenderness=diameter>1e-9 ? max(0.0,1.0-min_width/diameter) : 0.0;
+        const double area_ratio=area/(max(1e-12,model.width*model.depth));
+        const double height_ratio=shape.height/max(1e-12,pb.zmax);
+        StaticTypeInfo info;
+        info.type=t;
+        info.area_ratio=area_ratio;
+        info.concavity=concavity;
+        info.slenderness=slenderness;
+        info.height_ratio=height_ratio;
+        info.volume=area*shape.height;
+        const bool group_part=pb.parts[t].id.rfind("group-",0)==0;
+        const double category_bonus=
+            (pb.parts[t].phase==0 ? weight_public_board : 0.0) +
+            (group_part ? weight_group : 0.0);
+        info.score=weight_area*area_ratio+weight_concavity*concavity+
+                   weight_slenderness*slenderness+weight_height*height_ratio+
+                   category_bonus;
+        static_info.push_back(info);
+    }
+    vector<size_t> static_order(static_info.size());
+    iota(static_order.begin(),static_order.end(),0);
+    stable_sort(static_order.begin(),static_order.end(),[&](size_t a,size_t b) {
+        const auto& A=static_info[a]; const auto& B=static_info[b];
+        if (abs(A.score-B.score)>1e-12) return A.score>B.score;
+        if (abs(A.volume-B.volume)>1e-9) return A.volume>B.volume;
+        return pb.parts[a].id<pb.parts[b].id;
+    });
+    // Optional diagnostic/portfolio order: place the listed type IDs first in
+    // exactly that order, then keep the weighted order for any others.  This is
+    // useful for testing whether a specific macro layer schedule can break a
+    // search plateau; it is not needed by the normal weighted mode.
+    bool forced_type_order=false;
+    if (const auto& forced=cfg.extra.at("difficulty_type_order"); forced.is_arr()) {
+        map<string,size_t> rank;
+        size_t next_rank=0;
+        for (const auto& idj : forced.a()) {
+            const string id=idj.s();
+            if (rank.emplace(id,next_rank).second) ++next_rank;
+        }
+        if (!rank.empty()) {
+            forced_type_order=true;
+            stable_sort(static_order.begin(),static_order.end(),[&](size_t a,size_t b) {
+                auto ra=rank.find(pb.parts[a].id), rb=rank.find(pb.parts[b].id);
+                const size_t va=ra==rank.end()?numeric_limits<size_t>::max():ra->second;
+                const size_t vb=rb==rank.end()?numeric_limits<size_t>::max():rb->second;
+                if (va!=vb) return va<vb;
+                const auto& A=static_info[a]; const auto& B=static_info[b];
+                if (abs(A.score-B.score)>1e-12) return A.score>B.score;
+                if (abs(A.volume-B.volume)>1e-9) return A.volume>B.volume;
+                return pb.parts[a].id<pb.parts[b].id;
+            });
+        }
+    }
+
+    struct DepthStat {
+        uint64_t states=0,type_branch_attempts=0,type_branch_prunes=0;
+        uint64_t candidate_trials=0,candidate_batches=0,backtracks=0;
+        uint64_t verification_failures=0;
+    };
+    struct TypeStat {
+        uint64_t branches=0,with_candidates=0,no_candidate_finished=0,no_candidate_incomplete=0;
+        uint64_t candidate_trials=0,subtree_failures=0,trial_caps_hit=0,generation_budget_hits=0;
+        uint64_t candidate_batches=0;
+        PlacementDiagnostics diagnostics;
+    };
+    struct SearchStats {
+        uint64_t states=0,type_branch_attempts=0,type_branch_prunes=0;
+        uint64_t branches_with_candidates=0,branches_no_candidate_finished=0;
+        uint64_t branches_no_candidate_incomplete=0;
+        uint64_t candidate_trials=0,candidate_batches=0,subtree_failures=0;
+        uint64_t backtracks=0,trial_caps_hit=0,generation_budget_hits=0,verification_failures=0;
+        uint64_t async_started=0,async_merged_batches=0,async_merged_candidates=0,async_no_worker=0;
+        size_t max_depth=0,max_backtrack_depth=0,best_partial_parts=0;
+        double candidate_generation_sec=0;
+        bool timed_out=false,found=false;
+    } stats;
+    stats.best_partial_parts=current_layout.size();
+    map<size_t,DepthStat> depth_stats;
+    map<size_t,TypeStat> type_stats;
+    Json zero_events(Json::Array{});
+    map<size_t,map<size_t,PlacementDiagnostics>> zero_rejections_by_depth_type;
+    map<size_t,map<size_t,uint64_t>> zero_probe_count_by_depth_type;
+    Json found_validation(Json::Object{});
+    auto note_best=[&](const Layout& layout) {
+        if (layout.size()>stats.best_partial_parts) {
+            stats.best_partial_parts=layout.size();
+            best_layout=layout;
+        }
+    };
+    auto exact_validate_layout=[&](const Layout& layout) {
+        Json v(Json::Object{});
+        bool ok=true;
+        string reason;
+        vector<int> counts(pb.parts.size());
+        for (size_t t=0;t<counts.size();++t) counts[t]=pb.parts[t].quantity;
+        for (const auto& tile : layout) {
+            if (tile.type>=counts.size()) {ok=false;reason="unknown type";break;}
+            if (--counts[tile.type]<0) {ok=false;reason="too many instances of "+pb.parts[tile.type].id;break;}
+        }
+        if (ok) for (size_t t=0;t<counts.size();++t) if (counts[t]!=0) {
+            ok=false; reason="missing type "+pb.parts[t].id; break;
+        }
+        Layout prior;
+        if (ok) {
+            prior.reserve(layout.size());
+            for (size_t i=0;i<layout.size();++i) {
+                const auto& tile=layout[i];
+                if (!model.fits(tile,prior,true)) {
+                    ok=false;
+                    reason="exact polygon/bounds/support verification failed at placement "+
+                           to_string(i+1)+" ("+pb.parts[tile.type].id+")";
+                    break;
+                }
+                prior.push_back(tile);
+            }
+        }
+        v["passed"]=ok;
+        v["reason"]=reason;
+        v["parts"]=static_cast<int64_t>(layout.size());
+        v["exact_polygon_bounds_and_collision_recheck"]=ok;
+        v["exact_horizontal_support_recheck"]=ok;
+        v["side_contact_constraint"]="enforced while generating each candidate from contact equations";
+        v["inventory_complete"]=ok;
+        v["height_mm"]=layout_height(layout);
+        return v;
+    };
+    auto poses_json=[&](const Layout& layout) {
+        Json poses(Json::Object{});
+        poses["schema"]="face-layout-poses/v1";
+        Json placements(Json::Array{});
+        for (const auto& tile : layout) placements.push_back(probe_tile_json(model,tile));
+        poses["placements"]=move(placements);
+        return poses;
+    };
+
+    // -----------------------------------------------------------------------
+    // Explicit DFS stack.  Every frame is serializable: it stores the type
+    // cursor at this state, the active type branch, the lazy candidate producer
+    // cursor, the append-only candidate list and the next candidate index.
+    // -----------------------------------------------------------------------
+    struct PrefetchedBranch {
+        size_t type=0;
+        ProbeCandidateProducer producer;
+        vector<Tile> candidates;
+        uint64_t batches=0;
+        double generation_sec=0;
+        bool any_candidates=false;
+        bool timed_out=false;
+        bool cap_hit=false;
+    };
+    struct AsyncCandidateResult {
+        ProbeCandidateProducer producer;
+        vector<Tile> candidates;
+        uint64_t batches=0;
+        double generation_sec=0;
+        bool interrupted=false;
+        bool timed_out=false;
+    };
+    struct Frame {
+        size_t depth=0;
+        size_t type_cursor=0;
+        bool state_counted=false;
+        bool has_active=false;
+        size_t active_type=0;
+        ProbeCandidateProducer producer;
+        vector<Tile> candidates;
+        size_t next=0;
+        uint64_t trials=0,batches=0;
+        double generation_sec=0;
+        bool any_candidates=false;
+        bool prefetch_done=false;
+        bool branch_order_ready=false;
+        vector<size_t> branch_order;
+        vector<PrefetchedBranch> prefetched;
+        // While the main thread explores a child subtree, at most one batch
+        // for this frame can be generated by a worker.  The producer is moved
+        // into the future and merged back at the next safe point.
+        bool async_running=false;
+        std::future<AsyncCandidateResult> async_future;
+    };
+    vector<Frame> frames;
+    size_t root_depth=current_layout.size();
+
+    auto encode_layout_json=[&](const Layout& layout) {
+        Json arr(Json::Array{});
+        for (const auto& tile : layout) arr.push_back(probe_tile_json(model,tile));
+        return arr;
+    };
+    auto decode_checkpoint_tile=[&](const Json& row,Tile& tile,string& why)->bool {
+        if (!row.is_obj()) {why="tile is not an object";return false;}
+        const string id=row.at("type_id").s();
+        auto entry=find_if(pb.parts.begin(),pb.parts.end(),[&](const auto& part) {return part.id==id;});
+        if (entry==pb.parts.end()) {why="unknown type id "+id;return false;}
+        const size_t type=static_cast<size_t>(entry-pb.parts.begin());
+        const double z=row.at("z_mm").n(numeric_limits<double>::quiet_NaN());
+        const double form_index=row.at("form_index").n(-1);
+        const double degrees=row.at("rotation_deg").n(numeric_limits<double>::quiet_NaN());
+        const auto& position=row.at("position_mm");
+        if (form_index>=0 && form_index<model.shapes[type].size() && floor(form_index)==form_index &&
+            std::isfinite(degrees) && position.is_arr() && position.a().size()==3 &&
+            std::isfinite(z)) {
+            const size_t fi=static_cast<size_t>(form_index);
+            const auto& form=model.shapes[type][fi];
+            const double angle=remainder(degrees,360.0)*PI/180.0;
+            Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
+            const Vec2 origin{position[0].n(),position[1].n()};
+            for (Vec2& q : world.outer) q=q+origin;
+            for (auto& hole : world.holes) for (Vec2& q : hole) q=q+origin;
+            tile=Tile(type,move(world),z,row.at("height_mm").n(form.height),
+                row.at("third_face_gap_mm").is_num() ? optional<double>(row.at("third_face_gap_mm").n()) : nullopt,
+                static_cast<int>(row.at("preferred_side_contacts").n(0)),
+                row.at("side_overlap_score").n(0));
+            tile.has_profile_pose=true;
+            tile.profile_form_index=fi;
+            tile.profile_c=cos(angle);
+            tile.profile_s=sin(angle);
+            tile.profile_origin=origin;
+        } else {
+            if (!row.at("outer_mm").is_arr()) {why="tile has no form pose or outer outline";return false;}
+            Poly poly{read_points(row.at("outer_mm"),"checkpoint tile outer"),{}};
+            ensure_winding(poly.outer,true);
+            for (const auto& ring : row.at("holes_mm").a()) {
+                auto hole=read_points(ring,"checkpoint tile hole");
+                ensure_winding(hole,false);
+                poly.holes.push_back(move(hole));
+            }
+            const double height=row.at("height_mm").n(numeric_limits<double>::quiet_NaN());
+            if (!std::isfinite(z) || !(height>0)) {why="tile has invalid z/height";return false;}
+            tile=Tile(type,move(poly),z,height);
+        }
+        tile.exact_key=make_shared<const HashedTileKey>(tile_key(tile,tile.poly()));
+        return true;
+    };
+    auto decode_checkpoint_layout=[&](const Json& arr,Layout& out,string& why)->bool {
+        if (!arr.is_arr()) {why="layout is not an array";return false;}
+        out.clear();
+        for (const auto& row : arr.a()) {
+            Tile tile(0,Poly{{{0,0},{1,0},{1,1},{0,1}},{}},0,1);
+            if (!decode_checkpoint_tile(row,tile,why)) return false;
+            if (!model.fits(tile,out)) {why="checkpoint layout placement failed exact geometry check";return false;}
+            out.push_back(move(tile));
+        }
+        return true;
+    };
+    auto producer_to_json=[&](const ProbeCandidateProducer& producer) {
+        Json j(Json::Object{});
+        j["initialized"]=producer.initialized;
+        j["finished"]=producer.finished;
+        j["batches"]=static_cast<int64_t>(producer.batches);
+        j["matches"]=static_cast<int64_t>(producer.matches);
+        Json cursor(Json::Object{});
+        Json after(Json::Array{});
+        for (size_t k=0;k<producer.cursor.after.size();++k)
+            after.push_back(static_cast<int64_t>(producer.cursor.after[k]));
+        cursor["after"]=move(after);
+        cursor["started"]=producer.cursor.started;
+        cursor["positioned"]=producer.cursor.positioned;
+        cursor["finished"]=producer.cursor.finished;
+        cursor["at_type_start"]=producer.cursor.at_type_start;
+        cursor["single_type"]=producer.cursor.single_type;
+        Json circle_origins(Json::Array{});
+        for (const auto& [x,y,zv] : producer.cursor.analytic_circle_origins)
+            circle_origins.push_back(Json::Array{static_cast<int64_t>(x),
+                static_cast<int64_t>(y),static_cast<int64_t>(zv)});
+        cursor["analytic_circle_origins"]=move(circle_origins);
+        j["cursor"]=move(cursor);
+        return j;
+    };
+    auto producer_from_json=[&](const Json& j,ProbeCandidateProducer& producer,string& why)->bool {
+        if (!j.is_obj()) {why="producer is not an object";return false;}
+        producer=ProbeCandidateProducer{};
+        producer.initialized=j.at("initialized").b(false);
+        producer.finished=j.at("finished").b(false);
+        producer.batches=static_cast<uint64_t>(max(0.0,j.at("batches").n(0)));
+        producer.matches=static_cast<uint64_t>(max(0.0,j.at("matches").n(0)));
+        const auto& cursor=j.at("cursor");
+        const auto& after=cursor.at("after");
+        for (size_t k=0;k<producer.cursor.after.size();++k)
+            producer.cursor.after[k]=static_cast<size_t>(max(0.0,after[k].n(0)));
+        producer.cursor.started=cursor.at("started").b(false);
+        producer.cursor.positioned=cursor.at("positioned").b(false);
+        producer.cursor.finished=cursor.at("finished").b(false);
+        producer.cursor.at_type_start=cursor.at("at_type_start").b(false);
+        producer.cursor.single_type=cursor.at("single_type").b(false);
+        const Json& circle_origins=cursor.at("analytic_circle_origins");
+        if (circle_origins.is_arr()) {
+            for (const auto& row : circle_origins.a()) {
+                if (!row.is_arr()||row.a().size()<3) continue;
+                producer.cursor.analytic_circle_origins.emplace(
+                    static_cast<int64_t>(llround(row.a()[0].n(0))),
+                    static_cast<int64_t>(llround(row.a()[1].n(0))),
+                    static_cast<int64_t>(llround(row.a()[2].n(0))));
+            }
+        }
+        return true;
+    };
+    auto frame_to_json=[&](const Frame& frame) {
+        Json j(Json::Object{});
+        j["depth"]=static_cast<int64_t>(frame.depth);
+        j["type_cursor"]=static_cast<int64_t>(frame.type_cursor);
+        j["state_counted"]=frame.state_counted;
+        j["has_active"]=frame.has_active;
+        if (frame.has_active) j["active_type"]=pb.parts[frame.active_type].id;
+        j["next"]=0;
+        j["trials"]=static_cast<int64_t>(frame.trials);
+        j["batches"]=static_cast<int64_t>(frame.batches);
+        j["generation_sec"]=frame.generation_sec;
+        j["any_candidates"]=frame.any_candidates;
+        Json candidates(Json::Array{});
+        // Candidates before frame.next have already been moved into placement
+        // attempts; their Tile objects are moved-from.  Only the untried suffix
+        // is needed to resume this branch.
+        for (size_t i=frame.next;i<frame.candidates.size();++i) {
+            const Tile& tile=frame.candidates[i];
+            Json row=probe_tile_json(model,tile);
+            if (tile.third_gap) row["third_face_gap_mm"]=*tile.third_gap;
+            row["preferred_side_contacts"]=static_cast<int64_t>(tile.preferred_side_contacts);
+            row["side_overlap_score"]=tile.side_overlap_score;
+            candidates.push_back(move(row));
+        }
+        j["candidates"]=move(candidates);
+        j["producer"]=producer_to_json(frame.producer);
+        j["prefetch_done"]=frame.prefetch_done;
+        j["branch_order_ready"]=frame.branch_order_ready;
+        Json branch_order(Json::Array{});
+        for (size_t type : frame.branch_order) branch_order.push_back(pb.parts[type].id);
+        j["branch_order"]=move(branch_order);
+        Json prefetched(Json::Array{});
+        for (const auto& branch : frame.prefetched) {
+            Json b(Json::Object{});
+            b["type_id"]=pb.parts[branch.type].id;
+            b["batches"]=static_cast<int64_t>(branch.batches);
+            b["generation_sec"]=branch.generation_sec;
+            b["any_candidates"]=branch.any_candidates;
+            b["timed_out"]=branch.timed_out;
+            b["cap_hit"]=branch.cap_hit;
+            Json branch_candidates(Json::Array{});
+            for (const auto& tile : branch.candidates) {
+                Json row=probe_tile_json(model,tile);
+                if (tile.third_gap) row["third_face_gap_mm"]=*tile.third_gap;
+                row["preferred_side_contacts"]=static_cast<int64_t>(tile.preferred_side_contacts);
+                row["side_overlap_score"]=tile.side_overlap_score;
+                branch_candidates.push_back(move(row));
+            }
+            b["candidates"]=move(branch_candidates);
+            b["producer"]=producer_to_json(branch.producer);
+            prefetched.push_back(move(b));
+        }
+        j["prefetched"]=move(prefetched);
+        return j;
+    };
+
+    const string checkpoint_path=opts.checkpoint.empty()
+        ? (fs::path(opts.output)/"hardest_first_checkpoint.json").string()
+        : opts.checkpoint;
+    const double checkpoint_interval=opts.checkpoint_every_sec.value_or(30.0);
+    auto elapsed_total_now=[&] {
+        return accumulated_elapsed_sec + chrono::duration<double>(chrono::steady_clock::now()-started).count();
+    };
+    function<void()> save_checkpoint;
+    save_checkpoint=[&] {
+        Json checkpoint(Json::Object{});
+        checkpoint["schema"]="face-tiling-hardest-first-checkpoint/v1";
+        checkpoint["full_input_hash"]=pb.full_hash;
+        checkpoint["fixed_input_hash"]=pb.fixed_hash;
+        checkpoint["root_depth"]=static_cast<int64_t>(root_depth);
+        checkpoint["seed_parts"]=static_cast<int64_t>(initial_seed_parts);
+        checkpoint["elapsed_sec_total"]=elapsed_total_now();
+        checkpoint["exhausted"]=frames.empty() && !stats.found;
+        Json rem(Json::Array{});
+        for (int value : remaining) rem.push_back(static_cast<int64_t>(value));
+        checkpoint["remaining"]=move(rem);
+        checkpoint["current_layout"]=encode_layout_json(current_layout);
+        checkpoint["best_layout"]=encode_layout_json(best_layout);
+        checkpoint["statistics"]=Json(Json::Object{
+            {"state_expansions",static_cast<int64_t>(stats.states)},
+            {"type_branch_attempts",static_cast<int64_t>(stats.type_branch_attempts)},
+            {"type_branch_prunes",static_cast<int64_t>(stats.type_branch_prunes)},
+            {"branches_with_candidates",static_cast<int64_t>(stats.branches_with_candidates)},
+            {"branches_no_candidate_finished",static_cast<int64_t>(stats.branches_no_candidate_finished)},
+            {"branches_no_candidate_incomplete",static_cast<int64_t>(stats.branches_no_candidate_incomplete)},
+            {"candidate_trials",static_cast<int64_t>(stats.candidate_trials)},
+            {"candidate_batches",static_cast<int64_t>(stats.candidate_batches)},
+            {"subtree_failures",static_cast<int64_t>(stats.subtree_failures)},
+            {"backtracks",static_cast<int64_t>(stats.backtracks)},
+            {"trial_caps_hit",static_cast<int64_t>(stats.trial_caps_hit)},
+            {"generation_budget_hits",static_cast<int64_t>(stats.generation_budget_hits)},
+            {"verification_failures",static_cast<int64_t>(stats.verification_failures)},
+            {"max_depth",static_cast<int64_t>(stats.max_depth)},
+            {"max_backtrack_depth",static_cast<int64_t>(stats.max_backtrack_depth)},
+            {"best_partial_parts",static_cast<int64_t>(stats.best_partial_parts)},
+            {"candidate_generation_sec",stats.candidate_generation_sec},
+            {"async_started",static_cast<int64_t>(stats.async_started)},
+            {"async_merged_batches",static_cast<int64_t>(stats.async_merged_batches)},
+            {"async_merged_candidates",static_cast<int64_t>(stats.async_merged_candidates)},
+            {"async_no_worker",static_cast<int64_t>(stats.async_no_worker)}});
+        Json saved_frames(Json::Array{});
+        for (size_t fi=0;fi<frames.size();++fi) {
+            saved_frames.push_back(frame_to_json(frames[fi]));
+        }
+        checkpoint["frames"]=move(saved_frames);
+        const string text=json_dump(checkpoint,2);
+        write_text_atomic(checkpoint_path,text);
+    };
+
+    if (!opts.resume.empty()) {
+        Json checkpoint=parse_json_file(opts.resume);
+        if (checkpoint.at("schema").s()!="face-tiling-hardest-first-checkpoint/v1")
+            throw runtime_error("CHECKPOINT: expected face-tiling-hardest-first-checkpoint/v1");
+        if (checkpoint.at("full_input_hash").s()!=pb.full_hash)
+            throw runtime_error("CHECKPOINT: full input hash mismatch for hardest-first v2 resume");
+        resumed=true;
+        accumulated_elapsed_sec=checkpoint.at("elapsed_sec_total").n(0);
+        initial_seed_parts=static_cast<size_t>(max(0.0,checkpoint.at("seed_parts").n(0)));
+        root_depth=static_cast<size_t>(max(0.0,checkpoint.at("root_depth").n(0)));
+        string why;
+        if (!decode_checkpoint_layout(checkpoint.at("current_layout"),current_layout,why))
+            throw runtime_error("CHECKPOINT: current layout invalid: "+why);
+        if (!decode_checkpoint_layout(checkpoint.at("best_layout"),best_layout,why))
+            throw runtime_error("CHECKPOINT: best layout invalid: "+why);
+        remaining.assign(pb.parts.size(),0);
+        const auto& rem=checkpoint.at("remaining");
+        if (!rem.is_arr() || rem.a().size()!=remaining.size())
+            throw runtime_error("CHECKPOINT: remaining inventory shape mismatch");
+        for (size_t t=0;t<remaining.size();++t)
+            remaining[t]=(int)llround(rem[t].n(0));
+        const auto& s=checkpoint.at("statistics");
+        auto getu=[&](const char* key)->uint64_t {
+            return static_cast<uint64_t>(max(0.0,s.at(key).n(0)));
+        };
+        stats.states=getu("state_expansions");
+        stats.type_branch_attempts=getu("type_branch_attempts");
+        stats.type_branch_prunes=getu("type_branch_prunes");
+        stats.branches_with_candidates=getu("branches_with_candidates");
+        stats.branches_no_candidate_finished=getu("branches_no_candidate_finished");
+        stats.branches_no_candidate_incomplete=getu("branches_no_candidate_incomplete");
+        stats.candidate_trials=getu("candidate_trials");
+        stats.candidate_batches=getu("candidate_batches");
+        stats.subtree_failures=getu("subtree_failures");
+        stats.backtracks=getu("backtracks");
+        stats.trial_caps_hit=getu("trial_caps_hit");
+        stats.generation_budget_hits=getu("generation_budget_hits");
+        stats.verification_failures=getu("verification_failures");
+        stats.max_depth=static_cast<size_t>(getu("max_depth"));
+        stats.max_backtrack_depth=static_cast<size_t>(getu("max_backtrack_depth"));
+        stats.best_partial_parts=static_cast<size_t>(getu("best_partial_parts"));
+        stats.candidate_generation_sec=s.at("candidate_generation_sec").n(0);
+        stats.async_started=getu("async_started");
+        stats.async_merged_batches=getu("async_merged_batches");
+        stats.async_merged_candidates=getu("async_merged_candidates");
+        stats.async_no_worker=getu("async_no_worker");
+        stats.timed_out=false;
+        stats.found=false;
+        const auto& frame_arr=checkpoint.at("frames");
+        if (!frame_arr.is_arr()) throw runtime_error("CHECKPOINT: frames must be an array");
+        frames.clear();
+        for (const auto& fj : frame_arr.a()) {
+            Frame frame;
+            frame.depth=static_cast<size_t>(max(0.0,fj.at("depth").n(0)));
+            frame.type_cursor=static_cast<size_t>(max(0.0,fj.at("type_cursor").n(0)));
+            frame.state_counted=fj.at("state_counted").b(false);
+            frame.has_active=fj.at("has_active").b(false);
+            if (frame.has_active) {
+                const string active_id=fj.at("active_type").s();
+                auto entry=find_if(pb.parts.begin(),pb.parts.end(),[&](const auto& part) {return part.id==active_id;});
+                if (entry==pb.parts.end()) throw runtime_error("CHECKPOINT: unknown active type "+active_id);
+                frame.active_type=static_cast<size_t>(entry-pb.parts.begin());
+                if (!producer_from_json(fj.at("producer"),frame.producer,why))
+                    throw runtime_error("CHECKPOINT: bad candidate producer: "+why);
+                const auto& cj=fj.at("candidates");
+                if (!cj.is_arr()) throw runtime_error("CHECKPOINT: candidates must be an array");
+                for (const auto& row : cj.a()) {
+                    Tile tile(0,Poly{{{0,0},{1,0},{1,1},{0,1}},{}},0,1);
+                    if (!decode_checkpoint_tile(row,tile,why))
+                        throw runtime_error("CHECKPOINT: bad candidate tile: "+why);
+                    frame.candidates.push_back(move(tile));
+                }
+                frame.next=static_cast<size_t>(max(0.0,fj.at("next").n(0)));
+                frame.trials=static_cast<uint64_t>(max(0.0,fj.at("trials").n(0)));
+                frame.batches=static_cast<uint64_t>(max(0.0,fj.at("batches").n(0)));
+                frame.generation_sec=fj.at("generation_sec").n(0);
+                frame.any_candidates=fj.at("any_candidates").b(false);
+                if (frame.next>frame.candidates.size())
+                    throw runtime_error("CHECKPOINT: candidate next index exceeds candidate list");
+            }
+            frame.prefetch_done=fj.at("prefetch_done").b(false);
+            const auto& pfj=fj.at("prefetched");
+            if (pfj.is_arr()) {
+                for (const auto& bj : pfj.a()) {
+                    PrefetchedBranch branch;
+                    const string type_id=bj.at("type_id").s();
+                    auto entry=find_if(pb.parts.begin(),pb.parts.end(),[&](const auto& part) {return part.id==type_id;});
+                    if (entry==pb.parts.end()) throw runtime_error("CHECKPOINT: unknown prefetched type "+type_id);
+                    branch.type=static_cast<size_t>(entry-pb.parts.begin());
+                    branch.batches=static_cast<uint64_t>(max(0.0,bj.at("batches").n(0)));
+                    branch.generation_sec=bj.at("generation_sec").n(0);
+                    branch.any_candidates=bj.at("any_candidates").b(false);
+                    branch.timed_out=bj.at("timed_out").b(false);
+                    branch.cap_hit=bj.at("cap_hit").b(false);
+                    if (!producer_from_json(bj.at("producer"),branch.producer,why))
+                        throw runtime_error("CHECKPOINT: bad prefetched producer: "+why);
+                    const auto& cj=bj.at("candidates");
+                    if (!cj.is_arr()) throw runtime_error("CHECKPOINT: prefetched candidates must be an array");
+                    for (const auto& row : cj.a()) {
+                        Tile tile(0,Poly{{{0,0},{1,0},{1,1},{0,1}},{}},0,1);
+                        if (!decode_checkpoint_tile(row,tile,why))
+                            throw runtime_error("CHECKPOINT: bad prefetched tile: "+why);
+                        branch.candidates.push_back(move(tile));
+                    }
+                    frame.prefetched.push_back(move(branch));
+                }
+            }
+            frame.branch_order_ready=fj.at("branch_order_ready").b(false);
+            const auto& boj=fj.at("branch_order");
+            if (boj.is_arr()) {
+                for (const auto& idj : boj.a()) {
+                    const string type_id=idj.s();
+                    auto entry=find_if(pb.parts.begin(),pb.parts.end(),[&](const auto& part) {return part.id==type_id;});
+                    if (entry==pb.parts.end()) throw runtime_error("CHECKPOINT: unknown branch-order type "+type_id);
+                    frame.branch_order.push_back(static_cast<size_t>(entry-pb.parts.begin()));
+                }
+            }
+            frames.push_back(move(frame));
+        }
+        if (frames.empty() && !checkpoint.at("exhausted").b(false))
+            throw runtime_error("CHECKPOINT: empty frame stack without exhausted marker");
+    } else {
+        Frame root;
+        root.depth=current_layout.size();
+        frames.push_back(move(root));
+    }
+
+    // Parallel type-probe workers use independent Model instances.  The
+    // current Model has legacy mutable generation flags, so sharing one Model
+    // across these workers would race.  Each worker model is used by at most
+    // one async task at a time; results are joined before the main DFS moves.
+    const size_t worker_count=min<size_t>(max<size_t>(1,static_cast<size_t>(cfg.threads)),8);
+    vector<unique_ptr<Model>> worker_models;
+    if (worker_count>1) {
+        worker_models.reserve(worker_count);
+        for (size_t i=0;i<worker_count;++i)
+            worker_models.push_back(make_unique<Model>(pb,opts.local_rect_cover,opts.cavity_constraints));
+    }
+    mutex worker_pool_mutex;
+    vector<size_t> free_worker_indices;
+    for (size_t i=0;i<worker_models.size();++i) free_worker_indices.push_back(i);
+    auto acquire_worker=[&]() -> optional<size_t> {
+        lock_guard<mutex> lock(worker_pool_mutex);
+        if (free_worker_indices.empty()) return nullopt;
+        size_t index=free_worker_indices.back();
+        free_worker_indices.pop_back();
+        return index;
+    };
+    auto release_worker=[&](size_t index) {
+        lock_guard<mutex> lock(worker_pool_mutex);
+        free_worker_indices.push_back(index);
+    };
+
+    auto join_frame_async=[&](Frame& frame) {
+        if (!frame.async_running) return;
+        AsyncCandidateResult result=frame.async_future.get();
+        frame.async_running=false;
+        frame.producer=move(result.producer);
+        if (!result.candidates.empty()) {
+            frame.any_candidates=true;
+            frame.candidates.insert(frame.candidates.end(),
+                make_move_iterator(result.candidates.begin()),
+                make_move_iterator(result.candidates.end()));
+        }
+        frame.batches+=result.batches;
+        frame.generation_sec+=result.generation_sec;
+        stats.candidate_batches+=result.batches;
+        stats.candidate_generation_sec+=result.generation_sec;
+        if (result.batches) ++stats.async_merged_batches;
+        stats.async_merged_candidates+=result.candidates.size();
+        if (frame.active_type<type_stats.size())
+            type_stats[frame.active_type].candidate_batches+=result.batches;
+        if (result.timed_out) stats.timed_out=true;
+    };
+    auto join_all_async=[&] {
+        for (auto& frame : frames)
+            if (frame.async_running) join_frame_async(frame);
+    };
+    auto start_frame_async=[&](Frame& frame) {
+        if (frame.async_running || frame.producer.finished) return;
+        if (frame.generation_sec>=per_type_generation_seconds) return;
+        auto worker_index=acquire_worker();
+        if (!worker_index) {++stats.async_no_worker;return;}
+        ++stats.async_started;
+        const size_t type=frame.active_type;
+        const Layout layout_snapshot=current_layout;
+        const double left=per_type_generation_seconds-frame.generation_sec;
+        ProbeCandidateProducer producer=move(frame.producer);
+        frame.producer=ProbeCandidateProducer{};
+        frame.async_running=true;
+        const size_t index=*worker_index;
+        frame.async_future=async(launch::async,
+            [&,index,type,layout_snapshot,left,producer=move(producer)]() mutable {
+                AsyncCandidateResult result;
+                Model& worker=*worker_models[index];
+                worker.probe_ignore_horizontal_support=true;
+                const auto task_started=chrono::steady_clock::now();
+                try {
+                    bool interrupted=false;
+                    uint64_t batch_matches=0;
+                    const auto now=chrono::steady_clock::now();
+                    if (now>=deadline) {
+                        result.timed_out=true;
+                    } else {
+                        const double available=min(left,
+                            chrono::duration<double>(deadline-now).count());
+                        const double slice=min(0.5,max(0.01,available));
+                        append_probe_candidate_batch(
+                            worker,layout_snapshot,type,producer,result.candidates,
+                            deadline,slice,interrupted,batch_matches,candidate_batch);
+                        result.batches=1;
+                        result.interrupted=interrupted;
+                    }
+                    worker.probe_target_type.reset();
+                    result.producer=move(producer);
+                    result.generation_sec=chrono::duration<double>(
+                        chrono::steady_clock::now()-task_started).count();
+                    release_worker(index);
+                    return result;
+                } catch (...) {
+                    worker.probe_target_type.reset();
+                    release_worker(index);
+                    throw;
+                }
+            });
+    };
+
+    auto next_progress=started+chrono::duration_cast<chrono::steady_clock::duration>(
+        chrono::duration<double>(progress_every_sec));
+    auto note_progress=[&] {
+        const auto now=chrono::steady_clock::now();
+        if (now<next_progress) return;
+        const Frame* current_frame=frames.empty() ? nullptr : &frames.back();
+        size_t current_type_index=0,remaining_typen=0;
+        if (current_frame && current_frame->has_active) {
+            int phase=3;
+            if (honor_phases) {
+                for (size_t t=0;t<remaining.size();++t)
+                    if (remaining[t]>0) phase=min(phase,pb.parts[t].phase);
+            }
+            for (size_t t : static_order) {
+                if (remaining[t]<=0) continue;
+                if (honor_phases && pb.parts[t].phase!=phase) continue;
+                ++remaining_typen;
+                if (t==current_frame->active_type) current_type_index=remaining_typen;
+            }
+        }
+        size_t pose_known=0,pose_tried=0;
+        bool async_running=false,producer_finished=false;
+        size_t prefetched_ready=0;
+        string active_id="none";
+        if (current_frame && current_frame->has_active) {
+            pose_known=current_frame->candidates.size();
+            pose_tried=current_frame->trials;
+            async_running=current_frame->async_running;
+            producer_finished=current_frame->producer.finished;
+            prefetched_ready=current_frame->prefetched.size();
+            active_id=pb.parts[current_frame->active_type].id;
+        }
+        const auto wall_now=chrono::system_clock::to_time_t(chrono::system_clock::now());
+        tm wall_tm{};
+#if defined(_WIN32)
+        localtime_s(&wall_tm,&wall_now);
+#else
+        localtime_r(&wall_now,&wall_tm);
+#endif
+        char wall_text[32]{};
+        strftime(wall_text,sizeof(wall_text),"%Y-%m-%d %H:%M:%S",&wall_tm);
+        cout<<"["<<wall_text<<"] hardest_first_live"
+            <<" elapsed_sec="<<fixed<<setprecision(1)<<chrono::duration<double>(now-started).count()
+            <<" accumulated_sec="<<elapsed_total_now()
+            <<" parts="<<current_layout.size()<<"/"<<total_parts
+            <<" type="<<current_type_index<<"/"<<remaining_typen
+            <<" type_id="<<active_id
+            <<" pose="<<pose_tried<<"/"<<pose_known<<"known"
+            <<" async="<<(async_running?"yes":"no")
+            <<" async_started="<<stats.async_started
+            <<" async_merged="<<stats.async_merged_batches
+            <<" async_candidates="<<stats.async_merged_candidates
+            <<" producer_finished="<<(producer_finished?"yes":"no")
+            <<" prefetched="<<prefetched_ready
+            <<" frames="<<frames.size()
+            <<" states="<<stats.states
+            <<" branches="<<stats.type_branch_attempts
+            <<" candidate_trials="<<stats.candidate_trials
+            <<" backtracks="<<stats.backtracks
+            <<" max_backtrack_depth="<<stats.max_backtrack_depth
+            <<" best="<<stats.best_partial_parts<<"\n"<<flush;
+        next_progress=now+chrono::duration_cast<chrono::steady_clock::duration>(
+            chrono::duration<double>(progress_every_sec));
+    };
+
+    auto candidate_order_key=[&](const Tile& tile) {
+        uint64_t h=candidate_order_seed^0x9e3779b97f4a7c15ULL;
+        auto mix=[&](uint64_t v) {
+            v+=0x9e3779b97f4a7c15ULL; v=(v^(v>>30))*0xbf58476d1ce4e5b9ULL;
+            v=(v^(v>>27))*0x94d049bb133111ebULL; return v^(v>>31);
+        };
+        h=mix(h^(tile.type+1));
+        h=mix(h^bit_cast<uint64_t>(tile.z));
+        h=mix(h^bit_cast<uint64_t>(tile.height));
+        h=mix(h^bit_cast<uint64_t>(tile.lo.x));
+        h=mix(h^bit_cast<uint64_t>(tile.lo.y));
+        for (size_t i=0;i<tile.poly().outer.size() && i<4;++i) {
+            h=mix(h^bit_cast<uint64_t>(tile.poly().outer[i].x));
+            h=mix(h^bit_cast<uint64_t>(tile.poly().outer[i].y));
+        }
+        return h;
+    };
+    auto reorder_untried_candidates=[&](Frame& frame) {
+        if (!candidate_order_seed || frame.next>=frame.candidates.size()) return;
+        sort(frame.candidates.begin()+static_cast<ptrdiff_t>(frame.next),frame.candidates.end(),
+            [&](const Tile& a,const Tile& b) {
+                return candidate_order_key(a)<candidate_order_key(b);
+            });
+    };
+    auto start_next_type=[&](Frame& frame) -> bool {
+        const size_t depth=current_layout.size();
+        int current_phase=3;
+        if (honor_phases) {
+            for (size_t t=0;t<remaining.size();++t)
+                if (remaining[t]>0) current_phase=min(current_phase,pb.parts[t].phase);
+        }
+        const vector<size_t>& active_order=(dynamic_branch_order && frame.branch_order_ready)
+            ? frame.branch_order : static_order;
+        while (frame.type_cursor<active_order.size()) {
+            const size_t type=active_order[frame.type_cursor++];
+            if (remaining[type]<=0) continue;
+            if (honor_phases && pb.parts[type].phase!=current_phase) continue;
+            frame.has_active=true;
+            frame.active_type=type;
+            auto prefetched=find_if(frame.prefetched.begin(),frame.prefetched.end(),
+                [&](const PrefetchedBranch& branch) {return branch.type==type;});
+            if (prefetched!=frame.prefetched.end()) {
+                frame.producer=move(prefetched->producer);
+                // The producer workspace belongs to a worker-model instance.
+                // Keep the cursor and accepted candidates, but rebuild the
+                // workspace against this process's main model on continuation.
+                frame.producer.cursor.workspace.reset();
+                frame.candidates=move(prefetched->candidates);
+                frame.next=0;
+                frame.trials=0;
+                frame.batches=prefetched->batches;
+                frame.generation_sec=prefetched->generation_sec;
+                frame.any_candidates=prefetched->any_candidates;
+                frame.prefetched.erase(prefetched);
+            } else {
+                frame.producer=ProbeCandidateProducer{};
+                frame.candidates.clear();
+                frame.next=0;
+                frame.trials=0;
+                frame.batches=0;
+                frame.generation_sec=0;
+                frame.any_candidates=false;
+            }
+            ++stats.type_branch_attempts;
+            ++depth_stats[depth].type_branch_attempts;
+            ++type_stats[type].branches;
+            reorder_untried_candidates(frame);
+            return true;
+        }
+        return false;
+    };
+    auto finish_active_branch=[&](Frame& frame,const string& end_reason) {
+        // A branch must not be finalized while a worker still owns its producer.
+        if (frame.async_running) join_frame_async(frame);
+        auto& type_stat=type_stats[frame.active_type];
+        const size_t depth=current_layout.size();
+        type_stat.diagnostics.merge(frame.producer.diagnostics);
+        ++stats.type_branch_prunes;
+        ++depth_stats[depth].type_branch_prunes;
+        if (frame.any_candidates) {
+            ++stats.branches_with_candidates;
+            ++type_stat.with_candidates;
+        } else {
+            if (frame.producer.finished) {
+                ++stats.branches_no_candidate_finished;
+                ++type_stat.no_candidate_finished;
+            } else {
+                ++stats.branches_no_candidate_incomplete;
+                ++type_stat.no_candidate_incomplete;
+            }
+            zero_rejections_by_depth_type[depth][frame.active_type].merge(frame.producer.diagnostics);
+            ++zero_probe_count_by_depth_type[depth][frame.active_type];
+            if (zero_events.a().size()<512) {
+                Json ev(Json::Object{});
+                ev["depth"]=static_cast<int64_t>(depth);
+                ev["type_id"]=pb.parts[frame.active_type].id;
+                ev["finished"]=frame.producer.finished;
+                ev["generation_sec"]=frame.generation_sec;
+                ev["batches"]=static_cast<int64_t>(frame.batches);
+                ev["candidate_trials"]=static_cast<int64_t>(frame.trials);
+                ev["end_reason"]=end_reason;
+                ev["placement_diagnostics"]=placement_diagnostics_json(frame.producer.diagnostics,true);
+                zero_events.push_back(move(ev));
+            }
+        }
+        frame.has_active=false;
+    };
+    auto pop_state=[&] {
+        if (frames.empty()) return;
+        if (frames.back().async_running) join_frame_async(frames.back());
+        const size_t depth=frames.back().depth;
+        frames.pop_back();
+        ++stats.backtracks;
+        ++depth_stats[depth].backtracks;
+        stats.max_backtrack_depth=max(stats.max_backtrack_depth,depth);
+        if (current_layout.size()>root_depth) {
+            const size_t type=current_layout.back().type;
+            ++remaining[type];
+            current_layout.pop_back();
+            if (!frames.empty() && frames.back().has_active) {
+                ++stats.subtree_failures;
+                ++type_stats[frames.back().active_type].subtree_failures;
+            }
+        }
+    };
+
+    auto prefetch_frame_types=[&](Frame& frame) {
+        frame.prefetch_done=true;
+        if (worker_models.size()<=1 || stats.timed_out) return;
+        vector<size_t> types;
+        int current_phase=3;
+        if (honor_phases) {
+            for (size_t t=0;t<remaining.size();++t)
+                if (remaining[t]>0) current_phase=min(current_phase,pb.parts[t].phase);
+        }
+        for (size_t pos=frame.type_cursor;pos<static_order.size() && types.size()<worker_models.size();++pos) {
+            const size_t type=static_order[pos];
+            if (remaining[type]<=0) continue;
+            if (honor_phases && pb.parts[type].phase!=current_phase) continue;
+            types.push_back(type);
+        }
+        if (types.size()<=1) return;
+        const Layout layout_snapshot=current_layout;
+        vector<future<PrefetchedBranch>> futures;
+        futures.reserve(types.size());
+        for (size_t i=0;i<types.size();++i) {
+            auto worker_index=acquire_worker();
+            if (!worker_index) break;
+            const size_t index=*worker_index;
+            const size_t type=types[i];
+            futures.push_back(async(launch::async,
+                [&,index,type,layout_snapshot]() {
+                    PrefetchedBranch branch;
+                    branch.type=type;
+                    Model& worker=*worker_models[index];
+                    worker.probe_ignore_horizontal_support=true;
+                    const auto task_started=chrono::steady_clock::now();
+                    try {
+                        const bool keep_probing=dynamic_branch_order
+                            ? branch.candidates.size()<prefetch_candidate_cap
+                            : branch.candidates.empty();
+                        while (!branch.producer.finished && keep_probing &&
+                               branch.generation_sec<per_type_generation_seconds) {
+                            const auto now=chrono::steady_clock::now();
+                            if (now>=deadline) {branch.timed_out=true;break;}
+                            const double left=min(per_type_generation_seconds-branch.generation_sec,
+                                                  chrono::duration<double>(deadline-now).count());
+                            if (left<=0) {branch.timed_out=true;break;}
+                            const double slice=min(0.5,max(0.01,left));
+                            bool interrupted=false;
+                            uint64_t batch_matches=0;
+                            const size_t before=branch.candidates.size();
+                            size_t max_add=candidate_batch;
+                            if (dynamic_branch_order) {
+                                const size_t left_cap=prefetch_candidate_cap-branch.candidates.size();
+                                if (left_cap==0) {branch.cap_hit=true;break;}
+                                max_add=min(max_add,left_cap);
+                            }
+                            const size_t added=append_probe_candidate_batch(
+                                worker,layout_snapshot,type,branch.producer,branch.candidates,
+                                deadline,slice,interrupted,batch_matches,max_add);
+                            (void)added;
+                            ++branch.batches;
+                            branch.generation_sec=chrono::duration<double>(
+                                chrono::steady_clock::now()-task_started).count();
+                            if (branch.candidates.size()>before) branch.any_candidates=true;
+                            if (dynamic_branch_order && branch.candidates.size()>=prefetch_candidate_cap) {
+                                branch.cap_hit=true;
+                                break;
+                            }
+                            if (!dynamic_branch_order && !branch.candidates.empty()) break;
+                            if (branch.producer.finished) break;
+                            if (added==0 && !interrupted) break;
+                        }
+                        worker.probe_target_type.reset();
+                        branch.generation_sec=chrono::duration<double>(
+                            chrono::steady_clock::now()-task_started).count();
+                        release_worker(index);
+                        return branch;
+                    } catch (...) {
+                        worker.probe_target_type.reset();
+                        release_worker(index);
+                        throw;
+                    }
+                }));
+        }
+        if (futures.empty()) return;
+        for (auto& future : futures) {
+            PrefetchedBranch branch=future.get();
+            stats.candidate_batches+=branch.batches;
+            stats.candidate_generation_sec+=branch.generation_sec;
+            type_stats[branch.type].candidate_batches+=branch.batches;
+            if (branch.timed_out) stats.timed_out=true;
+            frame.prefetched.push_back(move(branch));
+        }
+    };
+
+    auto build_dynamic_branch_order=[&](Frame& frame) {
+        frame.branch_order_ready=true;
+        frame.branch_order.clear();
+        frame.type_cursor=0;
+        int current_phase=3;
+        if (honor_phases) {
+            for (size_t t=0;t<remaining.size();++t)
+                if (remaining[t]>0) current_phase=min(current_phase,pb.parts[t].phase);
+        }
+        vector<pair<tuple<bool,size_t,size_t>,size_t>> positive;
+        vector<bool> prefetched_type(pb.parts.size(),false);
+        for (const auto& branch : frame.prefetched) {
+            if (branch.type>=prefetched_type.size()) continue;
+            prefetched_type[branch.type]=true;
+            if (branch.any_candidates && !branch.candidates.empty()) {
+                // Exact small candidate domains first; capped/truncated domains
+                // are lower bounds and therefore sort after exhaustively known
+                // small domains.
+                positive.push_back({{branch.cap_hit,branch.candidates.size(),
+                    static_cast<size_t>(&branch-&frame.prefetched[0])},branch.type});
+            }
+        }
+        sort(positive.begin(),positive.end());
+        for (const auto& entry : positive) frame.branch_order.push_back(entry.second);
+        // Preserve exhaustive branch semantics: every other remaining type in
+        // the cached static order follows the dynamically prioritized probes.
+        for (size_t type : static_order) {
+            if (remaining[type]<=0) continue;
+            if (honor_phases && pb.parts[type].phase!=current_phase) continue;
+            if (prefetched_type[type]) {
+                auto found=find_if(frame.prefetched.begin(),frame.prefetched.end(),
+                    [&](const PrefetchedBranch& branch) {return branch.type==type;});
+                if (found!=frame.prefetched.end() && found->any_candidates) continue;
+            }
+            frame.branch_order.push_back(type);
+        }
+    };
+
+    const auto run_started=chrono::steady_clock::now();
+    auto last_checkpoint=run_started;
+    model.probe_ignore_horizontal_support=true;
+    while (!frames.empty()) {
+        const auto now=chrono::steady_clock::now();
+        if (now>=deadline) {stats.timed_out=true;break;}
+        if (checkpoint_interval>0 &&
+            chrono::duration<double>(now-last_checkpoint).count()>=checkpoint_interval) {
+            join_all_async();
+            save_checkpoint();
+            last_checkpoint=now;
+        }
+        note_progress();
+        Frame& frame=frames.back();
+        const size_t depth=current_layout.size();
+        if (depth==total_parts) {
+            Json validation=exact_validate_layout(current_layout);
+            if (validation.at("passed").b()) {
+                stats.found=true;
+                found_layout=current_layout;
+                found_validation=move(validation);
+                break;
+            }
+            ++stats.verification_failures;
+            ++depth_stats[depth].verification_failures;
+            pop_state();
+            continue;
+        }
+        if (!frame.state_counted) {
+            frame.state_counted=true;
+            ++stats.states;
+            ++depth_stats[depth].states;
+            stats.max_depth=max(stats.max_depth,depth);
+        }
+        if (!frame.has_active) {
+            if (!frame.prefetch_done) {
+                prefetch_frame_types(frame);
+                if (stats.timed_out) break;
+            }
+            if (dynamic_branch_order && !frame.branch_order_ready)
+                build_dynamic_branch_order(frame);
+            if (!start_next_type(frame)) {pop_state();continue;}
+            continue;
+        }
+        if (frame.async_running && frame.next>=frame.candidates.size()) {
+            join_frame_async(frame);
+            if (stats.timed_out) break;
+            continue;
+        }
+        if (frame.next<frame.candidates.size()) {
+            if (max_candidate_trials_per_type && frame.trials>=max_candidate_trials_per_type) {
+                ++stats.trial_caps_hit;
+                ++type_stats[frame.active_type].trial_caps_hit;
+                finish_active_branch(frame,"candidate_trial_cap");
+                continue;
+            }
+            Tile candidate=move(frame.candidates[frame.next++]);
+            ++frame.trials;
+            ++stats.candidate_trials;
+            ++depth_stats[depth].candidate_trials;
+            ++type_stats[frame.active_type].candidate_trials;
+            const size_t placed_type=frame.active_type;
+            // Overlap the next candidate batch for this parent state with the
+            // child subtree search.  Must be started before current_layout is
+            // mutated because the worker enumerates against the parent state.
+            start_frame_async(frame);
+            current_layout.push_back(move(candidate));
+            --remaining[placed_type];
+            note_best(current_layout);
+            stats.max_depth=max(stats.max_depth,current_layout.size());
+            Frame child;
+            child.depth=current_layout.size();
+            frames.push_back(move(child));
+            continue;
+        }
+        if (frame.producer.finished) {
+            finish_active_branch(frame,frame.any_candidates ? "candidate_domain_exhausted" : "no_candidates_finished");
+            continue;
+        }
+        if (frame.generation_sec>=per_type_generation_seconds) {
+            ++stats.generation_budget_hits;
+            ++type_stats[frame.active_type].generation_budget_hits;
+            finish_active_branch(frame,"generation_budget");
+            continue;
+        }
+        if (max_candidate_trials_per_type && frame.trials>=max_candidate_trials_per_type) {
+            ++stats.trial_caps_hit;
+            ++type_stats[frame.active_type].trial_caps_hit;
+            finish_active_branch(frame,"candidate_trial_cap");
+            continue;
+        }
+        const auto gen_start=chrono::steady_clock::now();
+        const double left=per_type_generation_seconds-frame.generation_sec;
+        const double slice=min(0.5,max(0.01,left));
+        bool interrupted=false;
+        uint64_t batch_matches=0;
+        const size_t before=frame.candidates.size();
+        const size_t added=append_probe_candidate_batch(
+            model,current_layout,frame.active_type,frame.producer,frame.candidates,
+            deadline,slice,interrupted,batch_matches,candidate_batch);
+        (void)added;
+        const double dt=chrono::duration<double>(chrono::steady_clock::now()-gen_start).count();
+        frame.generation_sec+=dt;
+        stats.candidate_generation_sec+=dt;
+        ++frame.batches;
+        ++stats.candidate_batches;
+        ++depth_stats[depth].candidate_batches;
+        ++type_stats[frame.active_type].candidate_batches;
+        if (frame.candidates.size()>before) {
+            frame.any_candidates=true;
+            reorder_untried_candidates(frame);
+        }
+        if (frame.candidates.size()==before && !frame.producer.finished && !interrupted) {
+            ++stats.generation_budget_hits;
+            ++type_stats[frame.active_type].generation_budget_hits;
+            finish_active_branch(frame,"candidate_generation_stalled");
+        }
+    }
+
+    join_all_async();
+    const double current_run_elapsed=chrono::duration<double>(chrono::steady_clock::now()-started).count();
+    accumulated_elapsed_sec+=current_run_elapsed;
+    if (stats.found || frames.empty()) {
+        std::error_code ec;
+        fs::remove(checkpoint_path,ec);
+    } else if (stats.timed_out) {
+        save_checkpoint();
+    }
+    model.probe_target_type.reset();
+    model.probe_ignore_horizontal_support=false;
+    const double elapsed=current_run_elapsed;
+
+    if (stats.found) best_layout=found_layout;
+    Json result(Json::Object{});
+    result["schema"]="face-tiling-hardest-first-branching/v2";
+    result["mode"]=dynamic_branch_order
+        ? "dynamic_candidate_count_type_branch_dfs"
+        : "static_order_type_branch_dfs";
+    result["input"]=pb.source_path;
+    result["seed_file"]=opts.hardest_first_seed;
+    result["seed_parts"]=static_cast<int64_t>(initial_seed_parts);
+    result["found"]=stats.found;
+    result["timed_out"]=stats.timed_out;
+    result["elapsed_sec"]=elapsed;
+    result["elapsed_sec_total"]=accumulated_elapsed_sec;
+    result["resumed"]=resumed;
+    result["resume_file"]=opts.resume;
+    result["checkpoint_file"]=checkpoint_path;
+    result["total_parts"]=static_cast<int64_t>(total_parts);
+    result["best_partial_parts"]=static_cast<int64_t>(stats.best_partial_parts);
+    result["seed_initial_parts"]=static_cast<int64_t>(initial_seed_parts);
+    auto remaining_json=[&](const Layout& layout) {
+        vector<int> counts(pb.parts.size());
+        for (size_t t=0;t<counts.size();++t) counts[t]=pb.parts[t].quantity;
+        for (const auto& tile : layout) if (tile.type<counts.size()) --counts[tile.type];
+        Json out(Json::Object{});
+        for (size_t t=0;t<counts.size();++t) if (counts[t]>0)
+            out[pb.parts[t].id]=static_cast<int64_t>(counts[t]);
+        return out;
+    };
+    result["best_partial_remaining"]=remaining_json(best_layout);
+    result["configuration"]=Json(Json::Object{
+        {"total_seconds",total_seconds},
+        {"candidate_batch",static_cast<int64_t>(candidate_batch)},
+        {"threads_requested",static_cast<int64_t>(cfg.threads)},
+        {"parallel_type_workers",static_cast<int64_t>(worker_models.size())},
+        {"parallel_type_prefetch","static_order_lookahead_with_worker_local_models"},
+        {"per_type_generation_seconds",per_type_generation_seconds},
+        {"max_candidate_trials_per_type",static_cast<int64_t>(max_candidate_trials_per_type)},
+        {"phase_policy",honor_phases?"honor_public_fixed_adjustable_order":"dynamic_across_all_remaining_phases"},
+        {"branch_order_policy",dynamic_branch_order?"fewest_probed_candidates_then_static":"static_order"},
+        {"prefetch_candidate_cap",static_cast<int64_t>(prefetch_candidate_cap)},
+        {"require_horizontal_support",model.require_horizontal_support},
+        {"single_side_contact_fallback",model.single_side_contact_fallback},
+        {"single_side_contact_fallback_min_depth",static_cast<int64_t>(model.single_side_contact_fallback_min_depth)},
+        {"critical_z_alignments",model.critical_z_alignments},
+        {"candidate_order_seed",static_cast<int64_t>(candidate_order_seed)},
+        {"forced_type_order",forced_type_order},
+        {"static_score","weight_area*area_ratio + weight_concavity*concavity + weight_slenderness*slenderness + weight_height*height_ratio"},
+        {"difficulty_weights",Json(Json::Object{
+            {"area",weight_area},{"concavity",weight_concavity},
+            {"slenderness",weight_slenderness},{"height",weight_height},
+            {"public_board_bonus",weight_public_board},{"group_bonus",weight_group}})},
+        {"static_score_precomputed_once",true},
+        {"type_branch_semantics","failed type is pruned only for the current layout; remaining count is unchanged"},
+        {"exact_cavity_proof_enabled",false},
+        {"candidate_rejection_diagnostics",true}});
+    Json order_json(Json::Array{});
+    for (size_t type : static_order) {
+        const auto& info=static_info[type];
+        Json e(Json::Object{});
+        e["type_id"]=pb.parts[type].id;
+        e["score"]=info.score;
+        e["area_ratio"]=info.area_ratio;
+        e["concavity"]=info.concavity;
+        e["slenderness"]=info.slenderness;
+        e["height_ratio"]=info.height_ratio;
+        e["quantity"]=static_cast<int64_t>(pb.parts[type].quantity);
+        order_json.push_back(move(e));
+    }
+    result["static_type_order"]=move(order_json);
+    Json ds(Json::Object{});
+    for (const auto& [depth,st] : depth_stats) {
+        Json d(Json::Object{});
+        d["states"]=static_cast<int64_t>(st.states);
+        d["type_branch_attempts"]=static_cast<int64_t>(st.type_branch_attempts);
+        d["type_branch_prunes"]=static_cast<int64_t>(st.type_branch_prunes);
+        d["candidate_trials"]=static_cast<int64_t>(st.candidate_trials);
+        d["candidate_batches"]=static_cast<int64_t>(st.candidate_batches);
+        d["backtracks"]=static_cast<int64_t>(st.backtracks);
+        d["verification_failures"]=static_cast<int64_t>(st.verification_failures);
+        ds[to_string(depth)]=move(d);
+    }
+    Json ts(Json::Object{});
+    for (const auto& [type,st] : type_stats) {
+        Json t(Json::Object{});
+        t["branches"]=static_cast<int64_t>(st.branches);
+        t["with_candidates"]=static_cast<int64_t>(st.with_candidates);
+        t["no_candidate_finished"]=static_cast<int64_t>(st.no_candidate_finished);
+        t["no_candidate_incomplete"]=static_cast<int64_t>(st.no_candidate_incomplete);
+        t["candidate_trials"]=static_cast<int64_t>(st.candidate_trials);
+        t["subtree_failures"]=static_cast<int64_t>(st.subtree_failures);
+        t["trial_caps_hit"]=static_cast<int64_t>(st.trial_caps_hit);
+        t["generation_budget_hits"]=static_cast<int64_t>(st.generation_budget_hits);
+        t["candidate_batches"]=static_cast<int64_t>(st.candidate_batches);
+        t["placement_diagnostics"]=placement_diagnostics_json(st.diagnostics,true);
+        ts[pb.parts[type].id]=move(t);
+    }
+    Json zero_agg(Json::Array{});
+    for (const auto& [depth,by_type] : zero_rejections_by_depth_type) {
+        for (const auto& [type,diagnostics] : by_type) {
+            Json e(Json::Object{});
+            e["depth"]=static_cast<int64_t>(depth);
+            e["type_id"]=pb.parts[type].id;
+            e["zero_probe_count"]=static_cast<int64_t>(zero_probe_count_by_depth_type[depth][type]);
+            e["placement_diagnostics"]=placement_diagnostics_json(diagnostics,false);
+            zero_agg.push_back(move(e));
+        }
+    }
+    result["statistics"]=Json(Json::Object{
+        {"state_expansions",static_cast<int64_t>(stats.states)},
+        {"type_branch_attempts",static_cast<int64_t>(stats.type_branch_attempts)},
+        {"type_branch_prunes",static_cast<int64_t>(stats.type_branch_prunes)},
+        {"branches_with_candidates",static_cast<int64_t>(stats.branches_with_candidates)},
+        {"branches_no_candidate_finished",static_cast<int64_t>(stats.branches_no_candidate_finished)},
+        {"branches_no_candidate_incomplete",static_cast<int64_t>(stats.branches_no_candidate_incomplete)},
+        {"candidate_trials",static_cast<int64_t>(stats.candidate_trials)},
+        {"candidate_batches",static_cast<int64_t>(stats.candidate_batches)},
+        {"subtree_failures",static_cast<int64_t>(stats.subtree_failures)},
+        {"backtracks",static_cast<int64_t>(stats.backtracks)},
+        {"trial_caps_hit",static_cast<int64_t>(stats.trial_caps_hit)},
+        {"generation_budget_hits",static_cast<int64_t>(stats.generation_budget_hits)},
+        {"verification_failures",static_cast<int64_t>(stats.verification_failures)},
+        {"max_depth",static_cast<int64_t>(stats.max_depth)},
+        {"max_backtrack_depth",static_cast<int64_t>(stats.max_backtrack_depth)},
+        {"best_partial_parts",static_cast<int64_t>(stats.best_partial_parts)},
+        {"candidate_generation_sec",stats.candidate_generation_sec},
+        {"async_started",static_cast<int64_t>(stats.async_started)},
+        {"async_merged_batches",static_cast<int64_t>(stats.async_merged_batches)},
+        {"async_merged_candidates",static_cast<int64_t>(stats.async_merged_candidates)},
+        {"async_no_worker",static_cast<int64_t>(stats.async_no_worker)}});
+    result["depth_stats"]=move(ds);
+    result["type_stats"]=move(ts);
+    result["zero_rejections_by_depth_type"]=move(zero_agg);
+    result["zero_event_samples"]=move(zero_events);
+    result["limitations"]=Json(Json::Array{
+        "Heuristic and incomplete: per-type candidate generation/trial budgets may prune a type or state before its true geometric domain is exhausted.",
+        "A failed type branch is local to the current layout; the type remains in remaining inventory and is retried in child states.",
+        "No exact cavity proof or critical-events global three-line enumeration is used.",
+        "Complete layouts are rechecked with exact polygon bounds/collision/support; side contacts are enforced during candidate generation."
+    });
+
+    const string result_path=(fs::path(opts.output)/"hardest_first_result.json").string();
+    if (stats.found) {
+        result["validation"]=found_validation;
+        result["layout"]=model.encode(found_layout);
+        write_text_atomic((fs::path(opts.output)/"hardest_first_poses.json").string(),
+                          json_dump(poses_json(found_layout),2));
+        write_probe_scad(model,found_layout,(fs::path(opts.output)/"hardest_first_preview.scad").string());
+        result["poses_file"]=(fs::path(opts.output)/"hardest_first_poses.json").string();
+    } else {
+        result["validation"]=Json(Json::Object{{"passed",false},
+            {"reason","no complete verified layout found within this heuristic search budget"}});
+        write_text_atomic((fs::path(opts.output)/"hardest_first_best_poses.json").string(),
+                          json_dump(poses_json(best_layout),2));
+        write_probe_scad(model,best_layout,(fs::path(opts.output)/"hardest_first_best_preview.scad").string());
+    }
+    write_text_atomic(result_path,json_dump(result,2));
+    cout<<"hardest_first_v2_found="<<(stats.found?"yes":"no")
+        <<" timed_out="<<(stats.timed_out?"yes":"no")
+        <<" seed_parts="<<initial_seed_parts
+        <<" placed="<<best_layout.size()
+        <<" total="<<total_parts
+        <<" states="<<stats.states
+        <<" type_branches="<<stats.type_branch_attempts
+        <<" candidate_trials="<<stats.candidate_trials
+        <<" backtracks="<<stats.backtracks
+        <<" max_backtrack_depth="<<stats.max_backtrack_depth
+        <<" elapsed_sec="<<elapsed<<"\n";
+    cout<<"hardest_first_result="<<result_path<<"\n";
+    return 0;
+}
+
+// Asynchronous context-switch candidate search.
+//
+// Design contract:
+//   * There is NO per-type wall-clock cutoff that classifies a type as failed.
+//   * Candidate generation runs as resumable producer batches in worker threads.
+//   * A search context can be suspended at any depth and resumed later.
+//   * The scheduler can switch to a candidate produced for an older/deeper
+//     context instead of waiting for the subtree it is currently examining.
+//   * An unfinished producer is only "waiting"; only producer.finished with an
+//     empty candidate queue means a type is truly exhausted at that state.
+static int hardest_first_context_switch_search(Model& model,const Problem& pb,const CliOptions& opts) {
+    if (model.lazy_type_order.empty() || model.part_priority.empty())
+        throw runtime_error("UNSUPPORTED: --hardest-first-context-switch requires geometric_packing input");
+    SearchConfig cfg=pb.cfg;
+    apply_runtime_overrides(cfg,opts);
+    const double requested_seconds=opts.hardest_first_seconds.value_or(cfg.time_budget_sec);
+    const bool unlimited=(requested_seconds<=0.0);
+    if (!unlimited && requested_seconds>86400.0)
+        throw runtime_error("INVALID: --hardest-first-seconds must be 0 (unlimited) or <=86400");
+    const auto started=chrono::steady_clock::now();
+    const auto deadline=unlimited ? chrono::steady_clock::time_point::max() :
+        started+chrono::duration_cast<chrono::steady_clock::duration>(chrono::duration<double>(requested_seconds));
+    // A producer is never cut off by wall time or by a truncated domain.  It
+    // hands one accepted child edge back to the scheduler at a time so the
+    // deepest search context can be reconsidered; the same persistent cursor is
+    // resumed immediately afterwards.  This is a scheduling handoff, not a
+    // candidate-domain limit.
+    const size_t candidate_batch=1;
+
+    size_t total_parts=0;
+    for (const auto& part : pb.parts) total_parts+=static_cast<size_t>(part.quantity);
+
+    auto type_area=[&](size_t type) {
+        double best=0;
+        for (const auto& form : model.shapes[type]) best=max(best,poly_area_abs(form.poly));
+        return best;
+    };
+    vector<size_t> type_order(model.shapes.size());
+    iota(type_order.begin(),type_order.end(),0);
+    stable_sort(type_order.begin(),type_order.end(),[&](size_t a,size_t b) {
+        const double aa=type_area(a),ab=type_area(b);
+        if (abs(aa-ab)>1e-9) return aa>ab;
+        const double va=model.part_volumes_mm3[a],vb=model.part_volumes_mm3[b];
+        if (abs(va-vb)>1e-9) return va>vb;
+        return pb.parts[a].id<pb.parts[b].id;
+    });
+    const size_t max_streams_per_context=8;
+    bool forced_type_order=false;
+    if (const auto& forced=cfg.extra.at("difficulty_type_order"); forced.is_arr() && !forced.a().empty()) {
+        forced_type_order=true;
+        map<string,size_t> rank;
+        for (size_t i=0;i<forced.a().size();++i) rank.try_emplace(forced.a()[i].s(),i);
+        stable_sort(type_order.begin(),type_order.end(),[&](size_t a,size_t b) {
+            auto ra=rank.find(pb.parts[a].id),rb=rank.find(pb.parts[b].id);
+            const size_t va=ra==rank.end()?numeric_limits<size_t>::max():ra->second;
+            const size_t vb=rb==rank.end()?numeric_limits<size_t>::max():rb->second;
+            if (va!=vb) return va<vb;
+            return type_area(a)>type_area(b);
+        });
+    }
+
+    struct CandidateStream {
+        size_t type=0;
+        ProbeCandidateProducer producer;
+        bool in_flight=false;
+        bool finished=false;
+    };
+    struct Context {
+        uint64_t id=0;
+        shared_ptr<const Layout> layout;
+        vector<int> remaining;
+        vector<char> started;
+        vector<CandidateStream> streams;
+        size_t next_type_cursor=0;
+        size_t depth=0;
+        bool dead=false;
+    };
+    // A worker returns fully materialized child search nodes.  There is no
+    // separate packing/placement phase: a candidate pose IS the edge to a child
+    // context, and the worker has already applied that edge to the parent state.
+    struct ChildState {
+        Layout layout;
+        vector<int> remaining;
+        size_t depth=0;
+    };
+    struct GenerationJob {
+        uint64_t context_id=0;
+        size_t stream_index=0;
+        size_t type=0;
+        size_t depth=0;
+        double area=0;
+        shared_ptr<const Layout> layout;
+        vector<int> remaining;
+        ProbeCandidateProducer producer;
+    };
+    struct GenerationJobLess {
+        bool operator()(const GenerationJob& a,const GenerationJob& b) const {
+            if (a.depth!=b.depth) return a.depth<b.depth;
+            if (abs(a.area-b.area)>1e-9) return a.area<b.area;
+            if (a.context_id!=b.context_id) return a.context_id>b.context_id;
+            return a.stream_index>b.stream_index;
+        }
+    };
+    struct GenerationResult {
+        uint64_t context_id=0;
+        size_t stream_index=0;
+        size_t type=0;
+        ProbeCandidateProducer producer;
+        vector<ChildState> children;
+        bool interrupted=false;
+        bool finished=false;
+        uint64_t matches=0;
+    };
+
+    unordered_map<uint64_t,Context> contexts;
+    contexts.reserve(16384);
+    uint64_t next_context_id=1;
+    uint64_t contexts_created=0,streams_created=0,streams_finished=0,child_states_created=0;
+
+    size_t worker_count=min<size_t>(16,max<size_t>(1,static_cast<size_t>(cfg.threads)));
+    vector<unique_ptr<Model>> worker_models;
+    worker_models.reserve(worker_count);
+    for (size_t i=0;i<worker_count;++i)
+        worker_models.push_back(make_unique<Model>(pb,opts.local_rect_cover,opts.cavity_constraints));
+
+    mutex job_mutex;
+    condition_variable job_cv;
+    priority_queue<GenerationJob,vector<GenerationJob>,GenerationJobLess> job_queue;
+    mutex result_mutex;
+    vector<GenerationResult> result_queue;
+    atomic<bool> cancel{false};
+    atomic<bool> stop_workers{false};
+    atomic<bool> generation_interrupt{false};
+    atomic<size_t> outstanding{0};
+    uint64_t generated_batches=0,generated_candidates=0,generation_yields=0;
+    vector<thread> workers;
+    workers.reserve(worker_count);
+    for (size_t worker_index=0;worker_index<worker_count;++worker_index) {
+        workers.emplace_back([&,worker_index] {
+            Model& worker=*worker_models[worker_index];
+            while (true) {
+                GenerationJob job;
+                {
+                    unique_lock<mutex> lock(job_mutex);
+                    job_cv.wait(lock,[&] {return stop_workers.load() || !job_queue.empty();});
+                    if (stop_workers.load() && job_queue.empty()) break;
+                    job=move(const_cast<GenerationJob&>(job_queue.top()));
+                    job_queue.pop();
+                }
+                GenerationResult result;
+                result.context_id=job.context_id;
+                result.stream_index=job.stream_index;
+                result.type=job.type;
+                vector<Tile> candidates;
+                worker.probe_target_type=job.type;
+                worker.probe_ignore_horizontal_support=true;
+                // Keep the producer workspace across handoffs.  It contains
+                // only layout-local prepared yaw/target caches; resetting it on
+                // every one-child handoff was the main source of repeated work.
+                try {
+                    append_probe_candidate_batch(worker,*job.layout,job.type,job.producer,
+                        candidates,chrono::steady_clock::time_point::max(),0.0,
+                        result.interrupted,result.matches,candidate_batch,&generation_interrupt);
+                } catch (...) {
+                    worker.probe_target_type.reset();
+                    outstanding.fetch_sub(1);
+                    throw;
+                }
+                worker.probe_target_type.reset();
+                result.producer=move(job.producer);
+                result.finished=result.producer.finished;
+                ++generated_batches;
+                if (result.interrupted) ++generation_yields;
+                generated_candidates+=candidates.size();
+                result.children.reserve(candidates.size());
+                for (auto& tile : candidates) {
+                    Layout child_layout=*job.layout;
+                    child_layout.push_back(move(tile));
+                    vector<int> child_remaining=job.remaining;
+                    --child_remaining[job.type];
+                    result.children.push_back(ChildState{move(child_layout),move(child_remaining),
+                        job.depth+1});
+                }
+                {
+                    lock_guard<mutex> lock(result_mutex);
+                    result_queue.push_back(move(result));
+                }
+                outstanding.fetch_sub(1);
+            }
+        });
+    }
+
+    auto start_more_streams=[&](Context& ctx) {
+        size_t active=0;
+        for (const auto& stream : ctx.streams)
+            if (!stream.finished || stream.in_flight) ++active;
+        while (active<max_streams_per_context) {
+            bool started_one=false;
+            while (ctx.next_type_cursor<type_order.size()) {
+                const size_t type=type_order[ctx.next_type_cursor++];
+                if (ctx.remaining[type]<=0 || ctx.started[type]) continue;
+                ctx.started[type]=1;
+                ctx.streams.push_back(CandidateStream{type,ProbeCandidateProducer{},false,false});
+                ++streams_created;
+                ++active;
+                started_one=true;
+                break;
+            }
+            if (!started_one) break;
+        }
+    };
+
+    Layout best_layout;
+    Layout found_layout;
+    Json found_validation(Json::Object{});
+    bool found=false,timed_out=false;
+    uint64_t max_depth=0;
+    auto note_best=[&](const Layout& layout) {
+        if (layout.size()>best_layout.size()) {
+            best_layout=layout;
+            max_depth=max(max_depth,layout.size());
+        }
+    };
+    auto validate_layout=[&](const Layout& layout)->tuple<bool,string> {
+        vector<int> counts(pb.parts.size());
+        for (size_t t=0;t<counts.size();++t) counts[t]=pb.parts[t].quantity;
+        for (const auto& tile : layout) {
+            if (tile.type>=counts.size() || --counts[tile.type]<0)
+                return {false,"inventory mismatch"};
+        }
+        for (int value : counts) if (value!=0) return {false,"inventory incomplete"};
+        Layout prior;
+        prior.reserve(layout.size());
+        for (size_t i=0;i<layout.size();++i) {
+            const auto& tile=layout[i];
+            if (!model.fits(tile,prior,true))
+                return {false,"exact bounds/collision/support check failed at placement "+to_string(i+1)};
+            prior.push_back(tile);
+        }
+        return {true,"ok"};
+    };
+
+    auto layout_pose_json=[&](const Layout& layout) {
+        Json rows(Json::Array{});
+        for (const auto& tile : layout) rows.push_back(probe_tile_json(model,tile));
+        return rows;
+    };
+    auto producer_to_json=[&](const ProbeCandidateProducer& producer) {
+        Json j(Json::Object{});
+        j["initialized"]=producer.initialized;
+        j["finished"]=producer.finished;
+        j["batches"]=static_cast<int64_t>(producer.batches);
+        j["matches"]=static_cast<int64_t>(producer.matches);
+        Json cursor(Json::Object{});
+        Json after(Json::Array{});
+        for (size_t k=0;k<producer.cursor.after.size();++k)
+            after.push_back(static_cast<int64_t>(producer.cursor.after[k]));
+        cursor["after"]=move(after);
+        cursor["started"]=producer.cursor.started;
+        cursor["positioned"]=producer.cursor.positioned;
+        cursor["finished"]=producer.cursor.finished;
+        cursor["at_type_start"]=producer.cursor.at_type_start;
+        cursor["single_type"]=producer.cursor.single_type;
+        Json circle_origins(Json::Array{});
+        for (const auto& [x,y,zv] : producer.cursor.analytic_circle_origins)
+            circle_origins.push_back(Json::Array{static_cast<int64_t>(x),
+                static_cast<int64_t>(y),static_cast<int64_t>(zv)});
+        cursor["analytic_circle_origins"]=move(circle_origins);
+        j["cursor"]=move(cursor);
+        return j;
+    };
+    auto producer_from_json=[&](const Json& j) {
+        if (!j.is_obj()) throw runtime_error("CHECKPOINT: candidate producer must be an object");
+        ProbeCandidateProducer producer;
+        producer.initialized=j.at("initialized").b(false);
+        producer.finished=j.at("finished").b(false);
+        producer.batches=static_cast<uint64_t>(max(0.0,j.at("batches").n(0)));
+        producer.matches=static_cast<uint64_t>(max(0.0,j.at("matches").n(0)));
+        const Json& cursor=j.at("cursor");
+        const Json& after=cursor.at("after");
+        if (!after.is_arr()||after.a().size()!=producer.cursor.after.size())
+            throw runtime_error("CHECKPOINT: producer cursor.after has wrong size");
+        for (size_t k=0;k<producer.cursor.after.size();++k)
+            producer.cursor.after[k]=static_cast<size_t>(max(0.0,after[k].n(0)));
+        producer.cursor.started=cursor.at("started").b(false);
+        producer.cursor.positioned=cursor.at("positioned").b(false);
+        producer.cursor.finished=cursor.at("finished").b(false);
+        producer.cursor.at_type_start=cursor.at("at_type_start").b(false);
+        producer.cursor.single_type=cursor.at("single_type").b(false);
+        const Json& circle_origins=cursor.at("analytic_circle_origins");
+        if (circle_origins.is_arr()) for (const auto& row : circle_origins.a()) {
+            if (!row.is_arr()||row.a().size()!=3) continue;
+            producer.cursor.analytic_circle_origins.emplace(
+                static_cast<int64_t>(llround(row.a()[0].n(0))),
+                static_cast<int64_t>(llround(row.a()[1].n(0))),
+                static_cast<int64_t>(llround(row.a()[2].n(0))));
+        }
+        return producer;
+    };
+
+    set<RotationCanonicalHash> seen_rotation_states;
+    uint64_t rotation_duplicate_children_dropped=0;
+    const string forest_checkpoint_path=opts.checkpoint.empty()
+        ? (fs::path(opts.output)/"candidate_forest_checkpoint.json").string()
+        : opts.checkpoint;
+    const double checkpoint_interval_sec=opts.no_checkpoint ? 0.0 :
+        opts.checkpoint_every_sec.value_or(60.0);
+    const bool checkpoint_enabled=!opts.no_checkpoint && checkpoint_interval_sec>0.0;
+    auto checkpoint_started=chrono::steady_clock::now();
+    auto next_checkpoint_at=checkpoint_enabled
+        ? checkpoint_started+chrono::duration_cast<chrono::steady_clock::duration>(
+              chrono::duration<double>(checkpoint_interval_sec))
+        : chrono::steady_clock::time_point::max();
+    bool checkpoint_requested=false;
+    bool resume_loaded=false;
+    uint64_t checkpoint_writes=0;
+    double elapsed_sec_prior=0;
+    size_t initial_seed_parts=0;
+    string initial_seed_file=opts.hardest_first_seed;
+
+    auto snapshot_remaining_json=[&](const Layout& layout) {
+        vector<int> counts(pb.parts.size());
+        for (size_t t=0;t<counts.size();++t) counts[t]=pb.parts[t].quantity;
+        for (const auto& tile : layout)
+            if (tile.type<counts.size()) --counts[tile.type];
+        Json out(Json::Object{});
+        for (size_t t=0;t<counts.size();++t)
+            if (counts[t]>0) out[pb.parts[t].id]=static_cast<int64_t>(counts[t]);
+        return out;
+    };
+    auto snapshot_poses_json=[&](const Layout& layout) {
+        Json out(Json::Object{});
+        out["schema"]="face-layout-poses/v1";
+        out["placements"]=layout_pose_json(layout);
+        return out;
+    };
+
+    function<void()> save_forest_checkpoint;
+    save_forest_checkpoint=[&]() {
+        if (opts.no_checkpoint) return;
+        const double elapsed_total_now=elapsed_sec_prior+
+            chrono::duration<double>(chrono::steady_clock::now()-started).count();
+        Json checkpoint(Json::Object{});
+        checkpoint["schema"]="face-tiling-candidate-forest-checkpoint/v1";
+        checkpoint["input"]=pb.source_path;
+        checkpoint["full_input_hash"]=pb.full_hash;
+        checkpoint["fixed_input_hash"]=pb.fixed_hash;
+        checkpoint["elapsed_sec_prior"]=elapsed_sec_prior;
+        checkpoint["elapsed_sec_total"]=elapsed_total_now;
+        checkpoint["next_context_id"]=static_cast<int64_t>(next_context_id);
+        checkpoint["contexts_created"]=static_cast<int64_t>(contexts_created);
+        checkpoint["streams_created"]=static_cast<int64_t>(streams_created);
+        checkpoint["streams_finished"]=static_cast<int64_t>(streams_finished);
+        checkpoint["child_states_created"]=static_cast<int64_t>(child_states_created);
+        checkpoint["generated_batches"]=static_cast<int64_t>(generated_batches);
+        checkpoint["generated_candidates"]=static_cast<int64_t>(generated_candidates);
+        checkpoint["generation_yields"]=static_cast<int64_t>(generation_yields);
+        checkpoint["rotation_duplicate_children_dropped"]=
+            static_cast<int64_t>(rotation_duplicate_children_dropped);
+        checkpoint["checkpoint_writes"]=static_cast<int64_t>(checkpoint_writes);
+        checkpoint["initial_seed_parts"]=static_cast<int64_t>(initial_seed_parts);
+        checkpoint["initial_seed_file"]=initial_seed_file;
+        checkpoint["resume_loaded"]=resume_loaded;
+        checkpoint["best_layout"]=layout_pose_json(best_layout);
+        checkpoint["best_partial_parts"]=static_cast<int64_t>(best_layout.size());
+        Json hashes(Json::Array{});
+        for (const auto& hash : seen_rotation_states)
+            hashes.push_back(Json::Array{static_cast<int64_t>(hash.first),
+                                         static_cast<int64_t>(hash.second)});
+        checkpoint["seen_rotation_states"]=move(hashes);
+        Json context_rows(Json::Array{});
+        vector<uint64_t> ids;
+        ids.reserve(contexts.size());
+        for (const auto& [id,ctx] : contexts) if (!ctx.dead) ids.push_back(id);
+        sort(ids.begin(),ids.end());
+        for (uint64_t id : ids) {
+            const Context& ctx=contexts.at(id);
+            Json row(Json::Object{});
+            row["id"]=static_cast<int64_t>(ctx.id);
+            row["depth"]=static_cast<int64_t>(ctx.depth);
+            row["next_type_cursor"]=static_cast<int64_t>(ctx.next_type_cursor);
+            row["layout"]=layout_pose_json(*ctx.layout);
+            Json remaining(Json::Array{});
+            for (int value : ctx.remaining) remaining.push_back(static_cast<int64_t>(value));
+            row["remaining"]=move(remaining);
+            Json started(Json::Array{});
+            for (char value : ctx.started) started.push_back(static_cast<int64_t>(value?1:0));
+            row["started"]=move(started);
+            Json streams(Json::Array{});
+            for (const auto& stream : ctx.streams) {
+                Json srow(Json::Object{});
+                srow["type"]=static_cast<int64_t>(stream.type);
+                srow["finished"]=stream.finished;
+                srow["producer"]=producer_to_json(stream.producer);
+                streams.push_back(move(srow));
+            }
+            row["streams"]=move(streams);
+            context_rows.push_back(move(row));
+        }
+        checkpoint["contexts"]=move(context_rows);
+        write_text_atomic(forest_checkpoint_path,json_dump(checkpoint,2));
+        ++checkpoint_writes;
+        write_text_atomic((fs::path(opts.output)/"candidate_forest_progress.json").string(),
+            json_dump(Json(Json::Object{
+                {"schema","face-tiling-candidate-forest-progress/v1"},
+                {"elapsed_sec_total",elapsed_total_now},
+                {"best_partial_parts",static_cast<int64_t>(best_layout.size())},
+                {"best_partial_remaining",snapshot_remaining_json(best_layout)},
+                {"contexts_live",static_cast<int64_t>(ids.size())},
+                {"contexts_created",static_cast<int64_t>(contexts_created)},
+                {"child_states_created",static_cast<int64_t>(child_states_created)},
+                {"generated_batches",static_cast<int64_t>(generated_batches)},
+                {"generated_candidates",static_cast<int64_t>(generated_candidates)},
+                {"checkpoint_file",forest_checkpoint_path},
+                {"checkpoint_writes",static_cast<int64_t>(checkpoint_writes)}
+            }),2));
+        write_text_atomic((fs::path(opts.output)/"candidate_forest_best_poses.json").string(),
+                          json_dump(snapshot_poses_json(best_layout),2));
+    };
+
+    auto load_forest_checkpoint=[&](const string& path) {
+        const Json checkpoint=parse_json_file(path);
+        if (checkpoint.at("schema").s()!="face-tiling-candidate-forest-checkpoint/v1")
+            throw runtime_error("CHECKPOINT: not a candidate forest checkpoint");
+        if (checkpoint.at("full_input_hash").s()!=pb.full_hash)
+            throw runtime_error("CHECKPOINT: full input hash mismatch for candidate forest resume");
+        elapsed_sec_prior=checkpoint.at("elapsed_sec_total").n(0.0);
+        next_context_id=static_cast<uint64_t>(max(0.0,checkpoint.at("next_context_id").n(1)));
+        contexts_created=static_cast<uint64_t>(max(0.0,checkpoint.at("contexts_created").n(0)));
+        streams_created=static_cast<uint64_t>(max(0.0,checkpoint.at("streams_created").n(0)));
+        streams_finished=static_cast<uint64_t>(max(0.0,checkpoint.at("streams_finished").n(0)));
+        child_states_created=static_cast<uint64_t>(max(0.0,checkpoint.at("child_states_created").n(0)));
+        generated_batches=static_cast<uint64_t>(max(0.0,checkpoint.at("generated_batches").n(0)));
+        generated_candidates=static_cast<uint64_t>(max(0.0,checkpoint.at("generated_candidates").n(0)));
+        generation_yields=static_cast<uint64_t>(max(0.0,checkpoint.at("generation_yields").n(0)));
+        rotation_duplicate_children_dropped=static_cast<uint64_t>(max(0.0,
+            checkpoint.at("rotation_duplicate_children_dropped").n(0)));
+        checkpoint_writes=static_cast<uint64_t>(max(0.0,checkpoint.at("checkpoint_writes").n(0)));
+        initial_seed_parts=static_cast<size_t>(max(0.0,checkpoint.at("initial_seed_parts").n(0)));
+        initial_seed_file=checkpoint.at("initial_seed_file").s("");
+        contexts.clear();
+        for (const auto& row : checkpoint.at("contexts").a()) {
+            Context ctx;
+            ctx.id=static_cast<uint64_t>(max(0.0,row.at("id").n(0)));
+            ctx.depth=static_cast<size_t>(max(0.0,row.at("depth").n(0)));
+            ctx.next_type_cursor=static_cast<size_t>(max(0.0,row.at("next_type_cursor").n(0)));
+            vector<int> decoded_remaining;
+            Layout layout=decode_layout_poses_json(model,row.at("layout"),
+                                                   decoded_remaining,"candidate forest context");
+            ctx.layout=make_shared<const Layout>(move(layout));
+            ctx.remaining=decoded_remaining;
+            const Json& remaining=row.at("remaining");
+            if (remaining.is_arr()&&remaining.a().size()==ctx.remaining.size())
+                for (size_t i=0;i<ctx.remaining.size();++i)
+                    if (static_cast<int>(llround(remaining[i].n(0)))!=ctx.remaining[i])
+                        throw runtime_error("CHECKPOINT: context remaining inventory mismatch");
+            ctx.started.assign(pb.parts.size(),0);
+            const Json& started=row.at("started");
+            if (started.is_arr()) for (size_t i=0;i<min(started.a().size(),ctx.started.size());++i)
+                ctx.started[i]=started[i].b(false)?1:0;
+            ctx.streams.clear();
+            for (const auto& srow : row.at("streams").a()) {
+                CandidateStream stream;
+                stream.type=static_cast<size_t>(max(0.0,srow.at("type").n(0)));
+                if (stream.type>=model.shapes.size())
+                    throw runtime_error("CHECKPOINT: context stream has invalid type");
+                stream.finished=srow.at("finished").b(false);
+                stream.in_flight=false;
+                stream.producer=producer_from_json(srow.at("producer"));
+                ctx.streams.push_back(move(stream));
+            }
+            next_context_id=max(next_context_id,ctx.id+1);
+            contexts.emplace(ctx.id,move(ctx));
+        }
+        if (contexts.empty()) throw runtime_error("CHECKPOINT: candidate forest has no live contexts");
+        vector<int> best_remaining;
+        best_layout=decode_layout_poses_json(model,checkpoint.at("best_layout"),
+                                             best_remaining,"candidate forest best layout");
+        max_depth=max(max_depth,best_layout.size());
+        seen_rotation_states.clear();
+        for (const auto& hash_row : checkpoint.at("seen_rotation_states").a()) {
+            if (!hash_row.is_arr()||hash_row.a().size()!=2) continue;
+            seen_rotation_states.insert({static_cast<uint64_t>(
+                llround(hash_row.a()[0].n(0))),static_cast<uint64_t>(
+                llround(hash_row.a()[1].n(0)))});
+        }
+        if (seen_rotation_states.empty())
+            for (const auto& [id,ctx] : contexts)
+                seen_rotation_states.insert(canonical_rotation_layout_hash(
+                    *ctx.layout,model.width,model.depth));
+        resume_loaded=true;
+    };
+
+    if (!opts.resume.empty()) {
+        load_forest_checkpoint(opts.resume);
+    }
+    if (!resume_loaded) {
+        Layout initial_seed_layout;
+        vector<int> initial_seed_remaining;
+        if (!opts.hardest_first_seed.empty()) {
+            initial_seed_layout=load_partial_seed_layout(model,opts.hardest_first_seed,
+                                                         initial_seed_remaining);
+            initial_seed_parts=initial_seed_layout.size();
+            note_best(initial_seed_layout);
+        }
+        Context root;
+        root.id=next_context_id++;
+        root.layout=make_shared<const Layout>(initial_seed_layout);
+        root.remaining.resize(pb.parts.size());
+        root.started.assign(pb.parts.size(),0);
+        if (initial_seed_parts>0) {
+            root.remaining=initial_seed_remaining;
+        } else {
+            for (size_t t=0;t<pb.parts.size();++t) root.remaining[t]=pb.parts[t].quantity;
+        }
+        root.depth=initial_seed_parts;
+        contexts.emplace(root.id,move(root));
+        ++contexts_created;
+        seen_rotation_states.insert(canonical_rotation_layout_hash(
+            initial_seed_layout,model.width,model.depth));
+    }
+    if (!opts.no_checkpoint) save_forest_checkpoint();
+    auto next_progress=chrono::steady_clock::now()+chrono::seconds(30);
+    bool stop_after_checkpoint=false;
+
+    while (true) {
+        const auto loop_now=chrono::steady_clock::now();
+        if (!unlimited && loop_now>=deadline) {
+            timed_out=true;
+            stop_after_checkpoint=true;
+            checkpoint_requested=true;
+            generation_interrupt.store(true,memory_order_relaxed);
+        }
+        if (checkpoint_enabled && loop_now>=next_checkpoint_at) {
+            checkpoint_requested=true;
+            generation_interrupt.store(true,memory_order_relaxed);
+        }
+        if (loop_now>=next_progress) {
+            size_t live_contexts=0,max_live=0,active_streams=0,in_flight_streams=0;
+            map<size_t,size_t> depth_hist;
+            for (const auto& [id,ctx] : contexts) {
+                if (ctx.dead) continue;
+                ++live_contexts;
+                max_live=max(max_live,ctx.depth);
+                ++depth_hist[ctx.depth];
+                for (const auto& stream : ctx.streams) {
+                    if (stream.in_flight) ++in_flight_streams;
+                    if (!stream.finished || stream.in_flight) ++active_streams;
+                }
+            }
+            const double live_sec=chrono::duration<double>(loop_now-started).count();
+            const auto wall_now=chrono::system_clock::to_time_t(chrono::system_clock::now());
+            tm wall_tm{};
+#if defined(_WIN32)
+            localtime_s(&wall_tm,&wall_now);
+#else
+            localtime_r(&wall_now,&wall_tm);
+#endif
+            char wall_text[32]{};
+            strftime(wall_text,sizeof(wall_text),"%Y-%m-%d %H:%M:%S",&wall_tm);
+            cout<<"["<<wall_text<<"] candidate_forest_live"
+                <<" elapsed_sec="<<fixed<<setprecision(1)<<live_sec
+                <<" best="<<best_layout.size()<<"/"<<total_parts
+                <<" contexts_total="<<contexts_created
+                <<" live_contexts="<<live_contexts
+                <<" max_live_depth="<<max_live
+                <<" active_streams="<<active_streams
+                <<" in_flight_streams="<<in_flight_streams
+                <<" outstanding="<<outstanding.load()
+                <<" children_created="<<child_states_created
+                <<" candidates="<<generated_candidates
+                <<" batches="<<generated_batches
+                <<" yields="<<generation_yields;
+            size_t shown=0;
+            for (auto it=depth_hist.rbegin();it!=depth_hist.rend() && shown<6;++it,++shown)
+                cout<<" d"<<it->first<<":"<<it->second;
+            cout<<"\n"<<flush;
+            next_progress=loop_now+chrono::seconds(30);
+        }
+
+        vector<GenerationResult> results;
+        {
+            lock_guard<mutex> lock(result_mutex);
+            results.swap(result_queue);
+        }
+        for (auto& result : results) {
+            auto it=contexts.find(result.context_id);
+            if (it==contexts.end()) continue;
+            Context& ctx=it->second;
+            if (result.stream_index>=ctx.streams.size()) continue;
+            auto& stream=ctx.streams[result.stream_index];
+            stream.in_flight=false;
+            const bool was_finished=stream.finished;
+            stream.producer=move(result.producer);
+            stream.finished=stream.producer.finished;
+            if (stream.finished && !was_finished) ++streams_finished;
+            for (auto& child_state : result.children) {
+                ++child_states_created;
+                if (child_state.layout.size()==total_parts) {
+                    auto [ok,reason]=validate_layout(child_state.layout);
+                    if (ok) {
+                        found=true;
+                        found_layout=move(child_state.layout);
+                        found_validation=Json(Json::Object{{"passed",true},{"reason","ok"},
+                            {"parts",static_cast<int64_t>(found_layout.size())},
+                            {"horizontal_support_requirement",model.require_horizontal_support?"required":"disabled"}});
+                        break;
+                    }
+                    continue;
+                }
+                const auto rotation_hash=canonical_rotation_layout_hash(
+                    child_state.layout,model.width,model.depth);
+                if (!seen_rotation_states.insert(rotation_hash).second) {
+                    ++rotation_duplicate_children_dropped;
+                    continue;
+                }
+                Context child;
+                child.id=next_context_id++;
+                child.layout=make_shared<const Layout>(move(child_state.layout));
+                child.remaining=move(child_state.remaining);
+                child.started.assign(pb.parts.size(),0);
+                child.depth=child_state.depth;
+                note_best(*child.layout);
+                contexts.emplace(child.id,move(child));
+                ++contexts_created;
+            }
+            if (found) break;
+        }
+        if (found) break;
+
+        if (checkpoint_requested) {
+            bool results_empty=false;
+            {
+                lock_guard<mutex> lock(result_mutex);
+                results_empty=result_queue.empty();
+            }
+            if (outstanding.load()!=0 || !results_empty) {
+                this_thread::sleep_for(chrono::milliseconds(1));
+                continue;
+            }
+            save_forest_checkpoint();
+            checkpoint_requested=false;
+            if (checkpoint_enabled)
+                next_checkpoint_at=chrono::steady_clock::now()+
+                    chrono::duration_cast<chrono::steady_clock::duration>(
+                        chrono::duration<double>(checkpoint_interval_sec));
+            if (stop_after_checkpoint) break;
+            generation_interrupt.store(false,memory_order_relaxed);
+        }
+
+        vector<GenerationJob> jobs;
+        vector<uint64_t> dead_ids;
+        for (auto& [id,ctx] : contexts) {
+            if (ctx.dead) continue;
+            start_more_streams(ctx);
+            size_t active=0;
+            for (const auto& stream : ctx.streams)
+                if (!stream.finished || stream.in_flight) ++active;
+            const bool unstarted=ctx.next_type_cursor<type_order.size();
+            if (active==0 && !unstarted) {ctx.dead=true;dead_ids.push_back(id);continue;}
+            for (size_t si=0;si<ctx.streams.size();++si) {
+                auto& stream=ctx.streams[si];
+                if (stream.finished || stream.in_flight) continue;
+                stream.in_flight=true;
+                GenerationJob job;
+                job.context_id=ctx.id; job.stream_index=si; job.type=stream.type;
+                job.depth=ctx.depth; job.area=type_area(stream.type);
+                job.layout=ctx.layout; job.remaining=ctx.remaining; job.producer=stream.producer;
+                jobs.push_back(move(job));
+            }
+        }
+        for (uint64_t id : dead_ids) contexts.erase(id);
+        sort(jobs.begin(),jobs.end(),[&](const GenerationJob& a,const GenerationJob& b) {
+            if (a.depth!=b.depth) return a.depth>b.depth;
+            if (abs(a.area-b.area)>1e-9) return a.area>b.area;
+            if (a.context_id!=b.context_id) return a.context_id<b.context_id;
+            return a.stream_index<b.stream_index;
+        });
+        const size_t inflight_cap=max<size_t>(worker_count*4,4);
+        size_t inflight_now=outstanding.load();
+        for (auto& job : jobs) {
+            if (inflight_now>=inflight_cap) {
+                auto it=contexts.find(job.context_id);
+                if (it!=contexts.end() && job.stream_index<it->second.streams.size())
+                    it->second.streams[job.stream_index].in_flight=false;
+                continue;
+            }
+            {
+                lock_guard<mutex> lock(job_mutex);
+                job_queue.push(move(job));
+            }
+            outstanding.fetch_add(1);
+            ++inflight_now;
+            job_cv.notify_one();
+        }
+
+        bool live=false;
+        for (const auto& [id,ctx] : contexts) if (!ctx.dead) {live=true;break;}
+        if (!live && outstanding.load()==0) break;
+        this_thread::sleep_for(chrono::milliseconds(1));
+    }
+
+    if (!found && !checkpoint_requested) save_forest_checkpoint();
+    generation_interrupt.store(true,memory_order_relaxed);
+    cancel.store(true);
+    {
+        lock_guard<mutex> lock(job_mutex);
+        stop_workers.store(true);
+    }
+    job_cv.notify_all();
+    for (auto& thread : workers) thread.join();
+    for (auto& worker : worker_models) model.merge_contour_feature_metrics(*worker);
+
+    const double elapsed=chrono::duration<double>(chrono::steady_clock::now()-started).count();
+    if (found) best_layout=found_layout;
+    auto remaining_json=[&](const Layout& layout) {
+        vector<int> counts(pb.parts.size());
+        for (size_t t=0;t<counts.size();++t) counts[t]=pb.parts[t].quantity;
+        for (const auto& tile : layout) if (tile.type<counts.size()) --counts[tile.type];
+        Json out(Json::Object{});
+        for (size_t t=0;t<counts.size();++t) if (counts[t]>0) out[pb.parts[t].id]=static_cast<int64_t>(counts[t]);
+        return out;
+    };
+    auto poses_json=[&](const Layout& layout) {
+        Json out(Json::Object{});
+        out["schema"]="face-layout-poses/v1";
+        Json placements(Json::Array{});
+        for (const auto& tile : layout) placements.push_back(probe_tile_json(model,tile));
+        out["placements"]=move(placements);
+        return out;
+    };
+    Json result(Json::Object{});
+    result["schema"]="face-tiling-candidate-forest/v1";
+    result["mode"]="candidate_list_is_the_search_tree";
+    result["input"]=pb.source_path;
+    result["found"]=found;
+    result["timed_out"]=timed_out;
+    result["elapsed_sec"]=elapsed;
+    result["elapsed_sec_total"]=elapsed_sec_prior+elapsed;
+    result["resumed"]=resume_loaded;
+    result["resume_file"]=opts.resume;
+    result["checkpoint_file"]=forest_checkpoint_path;
+    result["checkpoint_writes"]=static_cast<int64_t>(checkpoint_writes);
+    result["total_parts"]=static_cast<int64_t>(total_parts);
+    result["seed_file"]=initial_seed_file;
+    result["seed_parts"]=static_cast<int64_t>(initial_seed_parts);
+    result["best_partial_parts"]=static_cast<int64_t>(best_layout.size());
+    result["best_partial_remaining"]=remaining_json(best_layout);
+    result["configuration"]=Json(Json::Object{
+        {"candidate_batch",static_cast<int64_t>(candidate_batch)},
+        {"candidate_domain_limits","none"},
+        {"worker_threads",static_cast<int64_t>(worker_count)},
+        {"max_streams_per_context",static_cast<int64_t>(max_streams_per_context)},
+        {"per_type_candidate_time_budget","none"},
+        {"cooperative_preemption_quantum_sec",0.0},
+        {"preemption_semantics","no wall-clock candidate slice; every accepted child is an immediate resumable handoff; producer cursor/domain is never truncated"},
+        {"candidate_timeout_prunes",0},
+        {"packing_stage","none; worker-generated candidates directly become child search nodes"},
+        {"warm_start","load exact face-layout-poses/v1 seed; search only remaining inventory"},
+        {"seed_parts",static_cast<int64_t>(initial_seed_parts)},
+        {"checkpoint_interval_sec",checkpoint_interval_sec},
+        {"checkpoint_schema","face-tiling-candidate-forest-checkpoint/v1"},
+        {"resumable","frontier contexts + producer cursors + rotation hashes + best layout"},
+        {"type_order",forced_type_order?"forced_difficulty_order_then_area":"footprint_area_desc"},
+        {"child_state_canonicalization",
+            fabs(model.width-model.depth)<=geometric_epsilon ?
+                "rotation_0_90_180_270_square" : "rotation_0_180_rectangle"},
+        {"use_contour_features",model.use_contour_features},
+        {"contour_anchor_min_length_mm",model.contour_anchor_min_length_mm},
+        {"contour_arc_candidate_min_length_mm",model.contour_arc_candidate_min_length_mm},
+        {"contour_arc_candidate_min_radius_mm",model.contour_arc_candidate_min_radius_mm},
+        {"contour_arc_tangent_samples",static_cast<int64_t>(model.contour_arc_tangent_samples)},
+        {"contour_circle_tangent_samples",static_cast<int64_t>(model.contour_circle_tangent_samples)},
+        {"contour_circle_contact_equations",model.contour_circle_contacts},
+        {"contour_feature_metrics",model.contour_feature_stats()},
+        {"collision_geometry_source","original outer/holes; contour features are candidate hints only"},
+        {"global_run_wall_limit_sec",unlimited?0.0:requested_seconds},
+        {"global_run_limit_semantics","whole-run stop only; it does not classify a candidate/type as exhausted"}
+    });
+    result["statistics"]=Json(Json::Object{
+        {"contexts_created",static_cast<int64_t>(contexts_created)},
+        {"candidate_streams_created",static_cast<int64_t>(streams_created)},
+        {"candidate_streams_finished",static_cast<int64_t>(streams_finished)},
+        {"child_states_created",static_cast<int64_t>(child_states_created)},
+        {"candidate_batches_generated",static_cast<int64_t>(generated_batches)},
+        {"candidates_generated",static_cast<int64_t>(generated_candidates)},
+        {"max_depth",static_cast<int64_t>(max_depth)},
+        {"best_partial_parts",static_cast<int64_t>(best_layout.size())},
+        {"initial_seed_parts",static_cast<int64_t>(initial_seed_parts)},
+        {"candidate_timeout_prunes",0},
+        {"rotation_duplicate_child_states_dropped",
+            static_cast<int64_t>(rotation_duplicate_children_dropped)},
+        {"cooperative_generation_yields",static_cast<int64_t>(generation_yields)},
+        {"checkpoint_writes",static_cast<int64_t>(checkpoint_writes)},
+        {"resumed",resume_loaded}
+    });
+    if (found) result["validation"]=found_validation;
+    else result["validation"]=Json(Json::Object{{"passed",false},
+        {"reason",timed_out?"global run limit reached; candidate forest remains resumable":"candidate forest exhausted"}});
+    const string result_path=(fs::path(opts.output)/"candidate_forest_result.json").string();
+    if (found) {
+        write_text_atomic((fs::path(opts.output)/"candidate_forest_poses.json").string(),
+                          json_dump(poses_json(found_layout),2));
+        write_probe_scad(model,found_layout,(fs::path(opts.output)/"candidate_forest_preview.scad").string());
+    } else {
+        write_text_atomic((fs::path(opts.output)/"candidate_forest_best_poses.json").string(),
+                          json_dump(poses_json(best_layout),2));
+        write_probe_scad(model,best_layout,(fs::path(opts.output)/"candidate_forest_best_preview.scad").string());
+    }
+    write_text_atomic(result_path,json_dump(result,2));
+    cout<<"candidate_forest_found="<<(found?"yes":"no")
+        <<" timed_out="<<(timed_out?"yes":"no")
+        <<" placed="<<best_layout.size()<<"/"<<total_parts
+        <<" contexts="<<contexts_created
+        <<" streams="<<streams_created
+        <<" children="<<child_states_created
+        <<" candidates="<<generated_candidates
+        <<" candidate_timeout_prunes=0"
+        <<" elapsed_sec="<<elapsed<<"\n";
+    cout<<"candidate_forest_result="<<result_path<<"\n";
+    return 0;
+}
+
+static int run(const Problem& pb, const CliOptions& opts, const string& checkpoint) {
+    if (!opts.ignore_types.empty() || opts.reuse_adjusted_checkpoint)
+        throw runtime_error("UNSUPPORTED: face-tiling requires the same complete input");
+    Model model(pb,opts.local_rect_cover,opts.cavity_constraints);
+    if (opts.hardest_first) {
+        if (opts.hardest_first_context_switch)
+            return hardest_first_context_switch_search(model,pb,opts);
+        return opts.hardest_first_mrv
+            ? hardest_first_search(model,pb,opts)
+            : hardest_first_branching_search(model,pb,opts);
+    }
+    if (!opts.backtrack_seed.empty()) return backtrack_seed_search(model,opts);
+    if (!opts.probe_seed.empty())
+        return opts.probe_release ? probe_repair(model,opts) : probe_seed(model,opts);
+    model.cavity_metrics=opts.cavity_metrics;
+    model.cavity_line_localization=opts.cavity_line_localization;
+    model.cavity_source_prescreen=opts.cavity_source_prescreen;
+    model.cavity_proof_audit=opts.cavity_proof_audit;
+    if (opts.largest_remaining_cavity_prune) model.largest_remaining_cavity_prune=true;
+    if (opts.largest_remaining_cavity_exact_prune) {
+        model.enable_cavity_exact_prune();
+        if (opts.cavity_proof_ms) model.cavity_proof_ms=*opts.cavity_proof_ms;
+    }
+    else if (opts.largest_remaining_cavity_shape_prune) model.enable_cavity_dimension_prune();
+    DeferredParts deferred;
+    if (!opts.defer_types.empty()) {
+        if (!model.batch_by_part || !opts.verify_layout.empty() || opts.convert_checkpoint)
+            throw runtime_error("INVALID: --defer-type requires a geometric batch-by-part search");
+        deferred.types.resize(pb.parts.size());
+        for (const string& id : opts.defer_types) {
+            const auto part=find_if(pb.parts.begin(),pb.parts.end(),[&](const auto& type) {return type.id==id;});
+            if (part==pb.parts.end()) throw runtime_error("INVALID: unknown deferred type "+id);
+            const size_t type=static_cast<size_t>(part-pb.parts.begin());
+            if (deferred.types[type]) continue;
+            deferred.types[type]=true;
+            deferred.quantity+=part->quantity;
+        }
+    }
+    const bool first_only=pb.cfg.extra.at("first_solution_only").b(false);
+    if (opts.debug_profile && (!first_only || !opts.verify_layout.empty() || opts.convert_checkpoint))
+        throw runtime_error("INVALID: --debug-profile requires face-tiling depth-first search");
+    if (!opts.verify_layout.empty()) return verify_layout(model,opts);
+    using Clock=chrono::steady_clock;
+    double checkpoint_read_seconds=0, checkpoint_write_seconds=0;
+    size_t checkpoint_write_count=0;
+    face_checkpoint::State state;
+    auto& [pending,next,deepest_partial,discovered,expanded,duplicate,match_count,max_placed,prior_seconds,cursors]=state;
+    DfsResult dfs;
+    if (!opts.resume.empty()) {
+        if (opts.convert_checkpoint) {
+            error_code error;
+            if (fs::equivalent(opts.resume,checkpoint,error))
+                throw runtime_error("CHECKPOINT: conversion requires a separate output path");
+        }
+        const auto read_started=Clock::now();
+        face_checkpoint::read(opts.resume,model,state);
+        if (opts.debug_profile) checkpoint_read_seconds=chrono::duration<double>(Clock::now()-read_started).count();
+        cout<<"checkpoint_restored pending="<<pending.size()<<" visited="<<discovered.size()
+            <<" max_placed="<<max_placed<<" next="<<next.size()
+            <<" expanded="<<expanded<<" duplicates="<<duplicate
+            <<" equations="<<match_count<<" elapsed="<<setprecision(15)<<prior_seconds;
+        if (model.uses_cursor()) cout<<" cursors="<<cursors.size();
+        cout<<endl;
+    } else if (first_only) {
+        discovered.insert(model.key({}));
+    }
+    if (opts.convert_checkpoint) {
+        write_file_atomic(checkpoint,[&](ostream& out) {
+            face_checkpoint::write(out,pb.full_hash,state,prior_seconds,model.uses_cursor(),model.batch_by_part);
+        });
+        const auto [frontier_digest,visited_digest]=face_checkpoint::fingerprint(state);
+        cout<<"checkpoint_digest frontier="<<frontier_digest<<" visited="<<visited_digest<<endl;
+        cout<<"checkpoint_converted="<<checkpoint<<endl;
+        return 0;
+    }
+    const double seconds=opts.time_sec.value_or(pb.cfg.time_budget_sec);
+    if (!(seconds>0 && seconds<=1e9)) throw runtime_error("INVALID: invalid face-tiling time budget");
+    const int threads=max(1,opts.threads.value_or(pb.cfg.threads));
+    const auto start=Clock::now();
+    const auto deadline=start+chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
+    const double checkpoint_seconds=checkpoint.empty() ? 0.0 : opts.checkpoint_every_sec.value_or(300.0);
+    const auto checkpoint_interval=chrono::duration_cast<Clock::duration>(chrono::duration<double>(checkpoint_seconds));
+    auto elapsed=[&] { return prior_seconds+chrono::duration<double>(Clock::now()-start).count(); };
+    auto debug_report=[&](const DfsResult& search,double search_seconds) {
+        auto report=collect_profiles(search).report();
+        report["search_wall_seconds"]=search_seconds;
+        report["checkpoint_read_wall_seconds"]=checkpoint_read_seconds;
+        report["checkpoint_write_wall_seconds"]=checkpoint_write_seconds;
+        report["checkpoint_write_count"]=checkpoint_write_count;
+        return report;
+    };
+    if (opts.debug_profile) cout<<"debug_profile_enabled exclusive_worker_timings=1"<<endl;
+    auto save=[&](const face_checkpoint::LiveFrontier* live=nullptr) {
+        if (checkpoint.empty()) return;
+        const double spent=elapsed();
+        const auto write_started=Clock::now();
+        write_file_atomic(checkpoint,[&](ostream& out) {
+            face_checkpoint::write(out,pb.full_hash,state,spent,model.uses_cursor(),model.batch_by_part,live);
+        });
+        if (opts.debug_profile) {
+            checkpoint_write_seconds+=chrono::duration<double>(Clock::now()-write_started).count();
+            ++checkpoint_write_count;
+        }
+        if (live) cout<<"checkpoint_autosaved elapsed="<<spent<<endl;
+    };
+
+    auto boundary_score=[&](const Tile& tile) {
+        double sum=0;
+        int sides=0;
+        if (model.square.side>0 && model.square.members[tile.type]) {
+            for (const auto& f : build_side_faces(tile.poly())) {
+                Vec2 a=f.a-model.square.origin,b=f.b-model.square.origin;
+                auto at_wall=[&](double u,double v) {
+                    return abs(u-v)<geometric_epsilon &&
+                           (abs(u)<geometric_epsilon || abs(u-model.square.side)<geometric_epsilon);
+                };
+                if (at_wall(a.x,b.x) || at_wall(a.y,b.y)) {
+                    ++sides;
+                    sum+=len2(a-b);
+                }
+            }
+        }
+        bool near=tile.third_gap && *tile.third_gap<=model.contact_tol+geometric_epsilon;
+        double near_gap=near ? 0 : tile.third_gap.value_or(0);
+        const auto type_rank=model.geometric_packing && !model.batch_by_part
+            ? -static_cast<int64_t>(model.part_priority[tile.type]) : 0;
+        return tuple{type_rank,near,-near_gap,tile.preferred_side_contacts,sides,sum,-tile.z,
+                     poly_area_abs(tile.poly()),tile.side_overlap_score};
+    };
+    if (first_only && (next.empty() || model.improve_after_solution) && !pending.empty()) {
+        double incumbent=numeric_limits<double>::infinity();
+        if (model.improve_after_solution)
+            for (const auto& [key,layout] : next) incumbent=min(incumbent,layout_height(layout));
+        auto save_progress=[&](const PendingTasks& queue,const DfsResult& progress) {
+            const face_checkpoint::LiveFrontier live{queue,progress.workers};
+            save(&live);
+            if (opts.debug_profile)
+                cout<<"debug_profile_checkpoint "<<json_dump(debug_report(progress,elapsed()-prior_seconds),0)<<endl;
+        };
+        dfs=search_first(model,discovered,pending,cursors,max_placed,threads,deadline,boundary_score,incumbent,
+                         checkpoint_interval,deferred,opts.debug_profile,save_progress);
+        for (auto& worker : dfs.workers) {
+            expanded+=worker.expanded;
+            duplicate+=worker.duplicates;
+            match_count+=worker.equations;
+            max_placed=max(max_placed,worker.deepest.size());
+            if (worker.deepest.size()>deepest_partial.size()) deepest_partial=move(worker.deepest);
+            if (worker.solution) {
+                Key key=model.key(*worker.solution);
+                next.emplace(move(key),move(*worker.solution));
+            }
+        }
+    }
+    if (!first_only) while (!pending.empty() && Clock::now()<deadline) {
+        const auto work_deadline=checkpoint_interval==Clock::duration::zero()
+            ? deadline : min(deadline,Clock::now()+checkpoint_interval);
+        atomic<size_t> work{0};
+        mutex output;
+        auto worker=[&] {
+            uint64_t matches=0;
+            while (Clock::now()<work_deadline) {
+                size_t i=work.fetch_add(1);
+                if (i>=pending.size()) break;
+                const auto& parent=pending[i];
+                if (model.largest_remaining_cavity_prune && !model.cavity_allows_layout(parent,work_deadline)) continue;
+                auto placements=model.placements(parent,matches);
+                vector<pair<Key,Layout>> children;
+                for (auto& tile : placements) {
+                    Layout layout=parent;
+                    layout.push_back(move(tile));
+                    children.emplace_back(model.key(layout),move(layout));
+                }
+                lock_guard lock(output);
+                for (auto& [key,layout] : children)
+                    if (!next.try_emplace(move(key),move(layout)).second) ++duplicate;
+            }
+            lock_guard lock(output);
+            match_count+=matches;
+        };
+        vector<jthread> pool;
+        for (size_t i=1; i<min(static_cast<size_t>(threads),pending.size()); ++i) pool.emplace_back(worker);
+        worker();
+        pool.clear();
+        size_t finished=min(work.load(),pending.size());
+        expanded+=finished;
+        pending.erase(pending.begin(),pending.begin()+finished);
+        if (!next.empty()) max_placed=max(max_placed,next.begin()->second.size());
+        if (pending.empty() && !next.empty() && next.begin()->second.size()<model.quantity) {
+            pending.reserve(next.size());
+            for (auto& [key,layout] : next) pending.push_back(move(layout));
+            next.clear();
+            if (model.rank_wide_contacts)
+                stable_sort(pending.begin(),pending.end(),[&](const Layout& a,const Layout& b) {
+                    return boundary_score(a.back())>boundary_score(b.back());
+                });
+        }
+        cout<<"max_placed="<<max_placed<<" pending="<<pending.size()<<" expanded="<<expanded<<"\n"<<flush;
+        try {
+            save();
+        } catch (const exception& error) {
+            cerr<<"checkpoint_autosave_failed: "<<error.what()<<endl;
+        }
+    }
+    if (pending.empty() && !next.empty() && next.begin()->second.size()<model.quantity)
+        throw runtime_error("CHECKPOINT: an unfinished layer is missing its pending states");
+    double runtime=elapsed();
+    save();
+    const bool complete=pending.empty();
+    Json solutions(Json::Array{});
+    ostringstream preview;
+    preview<<"Show = 1;\n";
+    preview<<"color([.6,.7,.85,.35]) translate([0,0,-.4]) cube(["
+           <<model.width<<","<<model.depth<<",.4]);\n";
+    const array<const char*,7> colors={"#ca5c45","#326da2","#db9c30","#459984","#805cb1","#e1af62","#79ab49"};
+    double lowest_top=numeric_limits<double>::infinity();
+    size_t closed_count=0;
+    Json layout_heights(Json::Array{});
+    for (const auto& [key,layout] : next) {
+        if (layout.size()!=model.quantity) continue;
+        double top=0;
+        for (const auto& tile : layout) top=max(top,tile.top());
+        lowest_top=min(lowest_top,top);
+        if (top<=pb.boxH+geometric_epsilon) ++closed_count;
+        layout_heights.push_back(top);
+        solutions.push_back(model.encode(layout));
+        if (opts.no_scad || !pb.cfg.produce_scad) continue;
+        preview<<"if (Show == "<<solutions.a().size()<<") {\n";
+        for (size_t i=0; i<layout.size(); ++i) {
+            const auto& tile=layout[i];
+            Json vertices(Json::Array{}), paths(Json::Array{});
+            auto add_ring=[&](const vector<Vec2>& ring) {
+                Json indices(Json::Array{});
+                for (Vec2 q : ring) {
+                    indices.push_back(vertices.a().size());
+                    vertices.push_back(Json::Array{q.x,q.y});
+                }
+                paths.push_back(move(indices));
+            };
+            add_ring(tile.poly().outer);
+            for (const auto& hole : tile.poly().holes) add_ring(hole);
+            preview<<"  color(\""<<colors[i%colors.size()]<<"\") translate([0,0,"<<tile.z
+                   <<"]) linear_extrude("<<tile.height<<") polygon("<<json_dump(vertices,0)
+                   <<","<<json_dump(paths,0)<<");\n";
+        }
+        preview<<"}\n";
+    }
+    string status=first_only && !model.improve_after_solution && !solutions.a().empty() ? "solution_limit_reached" :
+        (complete ? (model.min_contact_faces==2 || model.fitted_contact_bands || model.fixed_support_fallback || model.geometric_packing ?
+            "representatives_exhausted" : (solutions.a().empty() ? "exhausted_no_solution" : "exhausted"))
+            : "time_limit_reached");
+    const size_t found=solutions.a().size();
+    Json result=Json::Object{{"schema","face-tiling/v1"},{"status",status},
+        {"complete_under_contact_model",complete && model.min_contact_faces==3 && !model.max_anchor_faces
+            && !model.fitted_contact_bands && !model.fixed_support_fallback && !model.geometric_packing},
+        {"representative_search_exhausted",complete},{"min_contact_faces",model.min_contact_faces},
+        {"fitted_contact_bands",model.fitted_contact_bands},
+        {"fitted_contact_fallback_only",model.fitted_contact_fallback_only},
+        {"fixed_support_fallback",model.fixed_support_fallback},
+        {"rectangular_cavity_filter",model.rectangular_cavity_filter},
+        {"moving_cover_method",model.local_rect_cover ? "precomputed_local_rectangles" : "rotated_outline_sweep"},
+        {"cavity_method",model.cavity_constraints ? "forbidden_region_queries" : "subtract_rectangles"},
+        {"lazy_candidate_batch",model.lazy_batch},
+        {"lazy_reuse_workspace",model.lazy_batch!=0 && model.lazy_reuse_workspace},
+        {"geometric_packing",model.geometric_packing},{"improve_after_solution",model.improve_after_solution},
+        {"nominal_three_contacts",model.nominal_three_contacts},
+        {"batch_by_part",model.batch_by_part},
+        {"phase_order",model.batch_by_part ? "rotating_types" :
+            model.lazy_batch || model.geometric_packing ? "part_priority" : "staged"},
+        {"prefer_nearest_third_face",model.min_contact_faces==2},
+        {"scope",model.nominal_three_contacts ? "One nominal pose per horizontal anchor and pair of nonparallel side anchors. Contact tolerances validate, and do not generate poses."
+            : model.geometric_packing ? "Nonoverlapping input solids at representative geometry-derived poses. Contacts rank candidates."
+            : model.min_contact_faces==2
+            ? "Three faces determine a pose. With two, solve the continuous collision and support intervals and minimize distance to a real third face."
+            : model.layered
+            ? "Polygonal prisms with bottom support at floor or a prior top face and two nonparallel lateral face contacts."
+            : (model.allow_endpoint_anchor
+               ? "Pieces on the floor with one lateral contact plus an endpoint or second edge."
+               : "Pieces on the floor with two nonparallel finite edge contacts per insertion.")},
+        {"allow_endpoint_anchor",model.allow_endpoint_anchor},{"max_placed",max_placed},
+        {"rank_wide_side_contacts",model.rank_wide_contacts},
+        {"preferred_side_overlap_ratio",model.ratio},{"preferred_wall_overlap_ratio",model.wall_ratio},
+        {"min_side_overlap_ratio",model.rank_wide_contacts ? 0.0 : model.ratio},
+        {"min_wall_overlap_ratio",model.rank_wide_contacts ? 0.0 : model.wall_ratio},
+        {"min_support_overlap_ratio",model.support_ratio},
+        {"max_anchor_faces_per_part",model.max_anchor_faces},
+        {"use_contour_features",model.use_contour_features},
+        {"contour_anchor_min_length_mm",model.contour_anchor_min_length_mm},
+        {"contour_arc_candidate_min_length_mm",model.contour_arc_candidate_min_length_mm},
+        {"contour_arc_candidate_min_radius_mm",model.contour_arc_candidate_min_radius_mm},
+        {"contour_arc_tangent_samples",static_cast<int64_t>(model.contour_arc_tangent_samples)},
+        {"contour_circle_tangent_samples",static_cast<int64_t>(model.contour_circle_tangent_samples)},
+        {"contour_circle_contact_equations",model.contour_circle_contacts},
+        {"contour_feature_metrics",model.contour_feature_stats()},
+        {"collision_geometry_source","original outer/holes; contour features are candidate hints only"},
+        {"exact_concave_and_hole_geometry",true},
+        {"polynomial_collision",model.polynomial_collision_stats()},
+        {"cavity_metrics",model.cavity_metrics_stats()},
+        {"largest_remaining_cavity_prune",model.cavity_prune_stats()},
+        {"nearest_third_position_samples",0},
+        {"layout_symmetry_dedup",model.symmetry},
+        {"face_equation_checks",static_cast<int64_t>(match_count)},
+        {"coordinate_grid_samples",0},{"angle_grid_samples",0},{"threads",threads},
+        {"time_budget_sec",seconds},{"elapsed_sec",runtime},{"expanded_states",static_cast<int64_t>(expanded)},
+        {"duplicates",static_cast<int64_t>(duplicate)},{"distinct_layouts",found},
+        {"allow_layers",model.layered},{"room_inner_mm",Json::Array{pb.boxL,pb.boxW,pb.boxH}},
+        {"absolute_max_height_mm",pb.zmax},{"closed_lid_layout_count",closed_count},
+        {"solution_heights_mm",move(layout_heights)},{"solutions",move(solutions)}};
+    if (first_only) {
+        result["unique_states"]=discovered.size();
+        result["peak_active_workers"]=dfs.peak_active;
+        if (opts.debug_profile) {
+            result["debug_profile"]=debug_report(dfs,runtime-prior_seconds);
+            cout<<"debug_profile_final "<<json_dump(result.at("debug_profile"),0)<<endl;
+        }
+        if (deferred.quantity) {
+            Json ids(Json::Array{});
+            for (size_t type=0;type<pb.parts.size();++type)
+                if (deferred.contains(type)) ids.push_back(pb.parts[type].id);
+            result["deferred_types"]=move(ids);
+            result["non_deferred_total"]=model.quantity-deferred.quantity;
+            size_t max_non_deferred=dfs.max_non_deferred;
+            if (found) max_non_deferred=model.quantity-deferred.quantity;
+            result["max_non_deferred_placed"]=max(max_non_deferred,deepest_partial.size()-deferred.count(deepest_partial));
+        }
+        vector<uint64_t> part_batches(model.shapes.size());
+        CavityStats cavity;
+        Json workers(Json::Array{});
+        for (const auto& w : dfs.workers) {
+            workers.push_back(Json::Object{{"expanded",static_cast<int64_t>(w.expanded)},
+                {"registered",static_cast<int64_t>(w.registered)},{"duplicates",static_cast<int64_t>(w.duplicates)},
+                {"batches",static_cast<int64_t>(w.batches)},{"backtracks",static_cast<int64_t>(w.backtracks)},
+                {"same_depth_switches",static_cast<int64_t>(w.same_depth_switches)},
+                {"yielded_batches",static_cast<int64_t>(w.yielded_batches)}});
+            for (size_t type=0;type<w.part_batches.size();++type) part_batches[type]+=w.part_batches[type];
+            cavity.yaws+=w.cavity.yaws;
+            cavity.rejected_yaws+=w.cavity.rejected_yaws;
+            cavity.rejected_horizontal_yaws+=w.cavity.rejected_horizontal_yaws;
+            cavity.rejected_pairs+=w.cavity.rejected_pairs;
+            cavity.visited_pairs+=w.cavity.visited_pairs;
+            cavity.rejected_origins+=w.cavity.rejected_origins;
+            cavity.prefix_hits+=w.cavity.prefix_hits;
+            cavity.equivalent_empty_yaws+=w.cavity.equivalent_empty_yaws;
+            cavity.moving_cover_cache_hits+=w.cavity.moving_cover_cache_hits;
+            cavity.moving_cover_cache_misses+=w.cavity.moving_cover_cache_misses;
+        }
+        result["worker_stats"]=move(workers);
+        if (model.geometric_packing && model.rectangular_cavity_filter)
+            result["cavity_screen"]=Json::Object{
+                {"yaw_checks",static_cast<int64_t>(cavity.yaws)},
+                {"rejected_yaw_checks",static_cast<int64_t>(cavity.rejected_yaws)},
+                {"rejected_horizontal_checks",static_cast<int64_t>(cavity.rejected_horizontal_yaws)},
+                {"rejected_contact_pairs",static_cast<int64_t>(cavity.rejected_pairs)},
+                {"visited_contact_pairs",static_cast<int64_t>(cavity.visited_pairs)},
+                {"rejected_origins",static_cast<int64_t>(cavity.rejected_origins)},
+                {"prefix_cache_hits",static_cast<int64_t>(cavity.prefix_hits)},
+                {"equivalent_empty_yaws",static_cast<int64_t>(cavity.equivalent_empty_yaws)},
+                {"moving_cover_cache_hits",static_cast<int64_t>(cavity.moving_cover_cache_hits)},
+                {"moving_cover_cache_misses",static_cast<int64_t>(cavity.moving_cover_cache_misses)}};
+        if (model.batch_by_part) {
+            Json counts(Json::Object{});
+            for (size_t type=0;type<part_batches.size();++type)
+                if (part_batches[type]) counts[pb.parts[type].id]=static_cast<int64_t>(part_batches[type]);
+            result["part_batches"]=move(counts);
+        }
+    }
+    if (model.square.side>0) result["square_group_side_mm"]=model.square.side;
+    result["square_group_corner_guide"]=model.square.corner_guide;
+    result["square_group_wall_band"]=model.square.wall_band;
+    result["contact_tolerance_mm"]=model.contact_tol;
+    if (model.square.wall_band) {
+        result["square_group_origin_mm"]=Json::Array{model.square.origin.x,model.square.origin.y};
+        result["square_group_wall_band_policy"]=model.square.adjacent_wall_band ?
+            "near_wall_intervals" : "opposite_wall_intersection";
+    }
+    if (found) {
+        result["height_mm"]=lowest_top;
+        result["lid_lift_mm"]=max(0.0,lowest_top-pb.boxH);
+    }
+    if (!found && !deepest_partial.empty()) result["deepest_partial"]=model.encode(deepest_partial);
+    write_text_atomic((fs::path(opts.output)/"result.json").string(),json_dump(result,2));
+    if (!opts.no_scad && pb.cfg.produce_scad)
+        write_text_atomic((fs::path(opts.output)/"preview.scad").string(),preview.str());
+    cout<<"status="<<status<<"\nlayouts="<<found<<"\nface_equation_checks="<<match_count<<"\nruntime_sec="<<runtime<<"\n";
+    return 0;
+}
+} // namespace face_tiling
+#include "face_localization.hpp"
