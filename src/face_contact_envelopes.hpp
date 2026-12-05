@@ -147,12 +147,21 @@ struct Region {
     Window origins;
 };
 
+static constexpr size_t contact_angle_bins=16;
+
+struct CenterRegion {
+    array<Window,contact_angle_bins> windows;
+    uint32_t mask=0;
+
+    bool empty() const { return mask==0; }
+};
+
 // Cache rotation bounds by angular interval. Bisection tightens a proof;
 // it never limits which poses the exact solver is allowed to return.
 class Reachable {
     static constexpr unsigned refinement=6;
     static constexpr size_t node_count=size_t{1}<<(refinement+1);
-    static constexpr size_t anchor_intervals=16;
+    static constexpr size_t anchor_intervals=contact_angle_bins;
 
     struct Heading {
         Range angle;
@@ -260,22 +269,31 @@ class Reachable {
         const Window possible=origin.intersect(contact_box(id,h));
         if (possible.empty()) return false;
         const auto t=bounds(possible);
+        const auto on_segment=[](Bounds2 p,const LineContact& line) {
+            const auto axis=perp_left(line.normal);
+            const auto [lo,hi]=minmax({dot2(axis,line.p0),dot2(axis,line.p1)});
+            return p.dot(point(axis)).hits(lo-margin,hi+margin);
+        };
         if (r.kind==Kind::arc_line) {
             const auto center=t+rotate(point(m.center),h);
             const auto normal=point(f.line->normal);
             const double offset=f.line->offset+r.signed_radius;
-            return center.dot(normal).hits(offset-margin,offset+margin);
+            return center.dot(normal).hits(offset-margin,offset+margin) && on_segment(center,*f.line);
         }
         if (r.kind==Kind::line_arc) {
             const auto center=unrotate(point(f.center)-t,h);
             const auto normal=point(m.line->normal);
             const double offset=m.line->offset+r.signed_radius;
-            return center.dot(normal).hits(offset-margin,offset+margin);
+            return center.dot(normal).hits(offset-margin,offset+margin) && on_segment(center,*m.line);
         }
         const auto delta=point(f.center)-t-rotate(point(m.center),h);
         const double radius=abs(r.signed_radius);
         const double near=max(0.,radius-margin),far=radius+margin;
-        return delta.norm_sq().hits(near*near,far*far);
+        if (!delta.norm_sq().hits(near*near,far*far)) return false;
+        const double k=m.radius/r.signed_radius-1.;
+        const auto tangent=point(f.center)+delta*Bound{k,k};
+        const double slack=margin*(1.+abs(k))+2e-7*f.radius;
+        return !tangent.window().intersect(Window{f.lo,f.hi}.padded(slack)).empty();
     }
 
     static Range bin(size_t i) {
@@ -436,11 +454,11 @@ public:
         return out;
     }
 
-    Window center_region(size_t id) {
+    CenterRegion center_region(size_t id) {
         const auto& r=catalog.relations[id];
         const auto& m=catalog.moving[r.moving];
         const Window target=center_extent(id);
-        Window result{{1.,1.},{0.,0.}};
+        CenterRegion result;
         // The cover spans the entire rotation domain. Each box retains
         // all centres that may fit at some heading in its interval.
         const auto& first=anchor(id);
@@ -451,9 +469,38 @@ public:
             const auto origin=first.origins[i].intersect(offsets(target,rotated).padded(margin));
             if (origin.empty()) continue;
             const auto w=translated(origin,rotated).padded(margin).intersect(target);
-            if (!w.empty()) result=result.empty() ? w : cover(result,w);
+            if (!w.empty()) {
+                result.windows[i]=w;
+                result.mask|=uint32_t{1}<<i;
+            }
         }
         return result;
+    }
+
+    CenterRegion shared_centers(size_t a,size_t b,const CenterRegion& first,const CenterRegion& second) const {
+        CenterRegion result;
+        const auto common=first.mask&second.mask;
+        for (size_t i=0;i<anchor_intervals;++i) {
+            if (!(common&(uint32_t{1}<<i))) continue;
+            const auto overlap=first.windows[i].intersect(second.windows[i]);
+            if (overlap.empty() || !center_locus_hits(a,overlap) || !center_locus_hits(b,overlap)) continue;
+            result.windows[i]=overlap.padded(margin);
+            result.mask|=uint32_t{1}<<i;
+        }
+        return result;
+    }
+
+    static bool center_possible(const CenterRegion& region,Vec2 center,optional<double> angle={}) {
+        for (size_t i=0;i<anchor_intervals;++i) {
+            if (!(region.mask&(uint32_t{1}<<i))) continue;
+            const auto& w=region.windows[i];
+            if (center.x<w.lo.x || center.x>w.hi.x || center.y<w.lo.y || center.y>w.hi.y) continue;
+            if (!angle) return true;
+            const auto [lo,hi]=bin(i);
+            if ((*angle>=lo-1e-9 && *angle<=hi+1e-9) || (*angle<=1e-9 && i+1==anchor_intervals))
+                return true;
+        }
+        return false;
     }
 
     bool center_locus_hits(size_t id,Window w) const {

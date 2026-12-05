@@ -35,6 +35,11 @@ public:
         }
     }
 
+    void rewind() {
+        active.clear();
+        cursor=0;
+    }
+
     vector<Span> spans(double lo,double hi) {
         const double mid=(lo+hi)*.5;
         while (cursor<edges.size() && edges[cursor].low<mid) active.push_back(&edges[cursor++]);
@@ -51,8 +56,9 @@ public:
 };
 
 template<class Visit>
-static bool for_span_pairs(const Poly& a, const Poly& b, Vec2 axis, Vec2 offset, Visit visit) {
-    Sections first(a,axis,offset), second(b,axis,{0,0});
+static bool for_span_pairs(Sections& first,Sections& second,Visit visit) {
+    first.rewind();
+    second.rewind();
     vector<double> levels;
     first.add_levels(levels);
     second.add_levels(levels);
@@ -66,6 +72,12 @@ static bool for_span_pairs(const Poly& a, const Poly& b, Vec2 axis, Vec2 offset,
             if (visit(u,v,hi-lo)) return true;
     }
     return false;
+}
+
+template<class Visit>
+static bool for_span_pairs(const Poly& a, const Poly& b, Vec2 axis, Vec2 offset, Visit visit) {
+    Sections first(a,axis,offset), second(b,axis,{0,0});
+    return for_span_pairs(first,second,visit);
 }
 
 static Range forbidden(const Span& a,const Span& b) {

@@ -199,6 +199,18 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 if (!isfinite(origin.x) || !isfinite(origin.y) ||
                     !isfinite(turn.c) || !isfinite(turn.s)) return;
                 if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseAttempt);
+                using contact_groups::contact_epsilon;
+                map<contact_groups::Number,double> constraints;
+                const auto add_contact=[&](const auto& r,double distance) {
+                    auto [entry,fresh]=constraints.try_emplace(number(r),distance);
+                    if (!fresh) entry->second=min(entry->second,distance);
+                };
+                if (groups) for (size_t i=0;i<active_count;++i) {
+                    const auto& r=*active[i];
+                    const auto distance=gap(r,turn,origin);
+                    if (!distance || *distance < -contact_epsilon) return;
+                    add_contact(r,max(0.,*distance));
+                }
                 Poly poly=rotate(form.poly,turn.c,turn.s);
                 for (auto& point : poly.outer) point=point+origin;
                 for (auto& hole : poly.holes) for (auto& point : hole) point=point+origin;
@@ -211,18 +223,6 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 if (tile.lo.x<-geometric_epsilon || tile.lo.y<-geometric_epsilon ||
                     tile.hi.x>width+geometric_epsilon || tile.hi.y>depth+geometric_epsilon) return;
                 if (groups) {
-                    using contact_groups::contact_epsilon;
-                    map<contact_groups::Number,double> constraints;
-                    const auto add_contact=[&](const auto& r,double distance) {
-                        auto [entry,fresh]=constraints.try_emplace(number(r),distance);
-                        if (!fresh) entry->second=min(entry->second,distance);
-                    };
-                    for (size_t i=0;i<active_count;++i) {
-                        const auto& r=*active[i];
-                        auto distance=gap(r,turn,origin);
-                        if (!distance || *distance < -contact_epsilon) return;
-                        add_contact(r,max(0.,*distance));
-                    }
                     if (!fits(tile,prior,true,profile,diagnostics)) return;
                     // Use every real physical touch, independent of which
                     // two or three equations happened to construct the pose.
@@ -478,23 +478,29 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                             continue;
                         }
                         const auto& second=relations[j];
-                        const auto q=contact_events::locus(second,catalog.moving[second.moving],
-                                                            catalog.fixed[second.fixed],lock.turn);
+                        const auto& moving_second=catalog.moving[second.moving];
+                        const auto& fixed_second=catalog.fixed[second.fixed];
                         const auto& [slide,coarse]=*localized;
+                        Interval finite{coarse.front().first,coarse.back().second};
+                        if (!contact_paths::finite_slide(finite,second,moving_second,fixed_second,
+                                                        lock.turn,slide.offset,slide.direction)) continue;
+                        const auto q=contact_events::locus(second,moving_second,fixed_second,lock.turn);
                         if (q.kind==ContactLocus::Kind::Line && abs(cross2(primary.normal,q.normal))<1e-10)
                             continue;
                         const auto point_on_slide=[&](const Interval& range) {
+                            const double left=max(range.first,finite.first),right=min(range.second,finite.second);
+                            if (left>right) return false;
                             if (q.kind==ContactLocus::Kind::Line) {
                                 const double base=dot2(q.normal,slide.offset)-q.offset;
                                 const double rate=dot2(q.normal,slide.direction);
-                                const auto [lo,hi]=minmax({base+rate*range.first,base+rate*range.second});
+                                const auto [lo,hi]=minmax({base+rate*left,base+rate*right});
                                 return lo<=contact_paths::margin && hi>=-contact_paths::margin;
                             }
                             const Vec2 delta=q.center-slide.offset;
-                            const double closest=clamp(dot2(delta,slide.direction),range.first,range.second);
+                            const double closest=clamp(dot2(delta,slide.direction),left,right);
                             const double low=len2(delta-slide.direction*closest);
-                            const double high=max(len2(delta-slide.direction*range.first),
-                                                  len2(delta-slide.direction*range.second));
+                            const double high=max(len2(delta-slide.direction*left),
+                                                  len2(delta-slide.direction*right));
                             return low<=q.radius+contact_paths::margin && high>=q.radius-contact_paths::margin;
                         };
                         if (!swept) {
@@ -537,8 +543,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                             same_center[i].push_back(k);
                     }
                 }
-                vector<optional<contact_paths::Window>> bounds(m);
-                const auto region=[&](size_t i) {
+                vector<optional<contact_paths::CenterRegion>> bounds(m);
+                const auto region=[&](size_t i) -> const contact_paths::CenterRegion& {
                     auto& cached=bounds[i];
                     if (!cached) cached=reachable->center_region(curved[i]);
                     return *cached;
@@ -554,17 +560,19 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         if (stop()) return candidates;
                         worked=true;
                         if (!catalog.compatible(a,b)) continue;
-                        const auto overlap=region(i).intersect(region(j));
-                        if (overlap.empty() || !reachable->center_locus_hits(a,overlap) ||
-                            !reachable->center_locus_hits(b,overlap)) continue;
+                        const auto overlap=reachable->shared_centers(a,b,region(i),region(j));
+                        if (overlap.empty()) continue;
                         ++equations;
                         contact_event_circle_pairs.fetch_add(1,memory_order_relaxed);
                         active={&relations[a],&relations[b],nullptr};
                         active_count=2;
-                        catalog.center_boundary_events(a,b,accept,[&](Vec2 center) {
-                            const auto enclosure=overlap.padded(contact_paths::margin);
-                            return center.x>=enclosure.lo.x && center.x<=enclosure.hi.x &&
-                                   center.y>=enclosure.lo.y && center.y<=enclosure.hi.y;
+                        const auto& local=catalog.moving[relations[a].moving];
+                        catalog.center_boundary_events(a,b,[&](auto turn,Vec2 origin) {
+                            const double angle=wrap_angle_0_2pi(atan2(turn.s,turn.c));
+                            if (contact_paths::Reachable::center_possible(overlap,
+                                    origin+turn.apply(local.center),angle)) accept(turn,origin);
+                        },[&](Vec2 center) {
+                            return contact_paths::Reachable::center_possible(overlap,center);
                         });
                     }
                 }

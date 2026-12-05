@@ -2501,26 +2501,40 @@ struct Model {
                                                   double guard=0.) {
         Vec2 lo{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()};
         Vec2 hi{-lo.x,-lo.y};
+        const Vec2 normal=perp_left(slide.direction);
+        double normal_lo=lo.x,normal_hi=-lo.x;
         for (Vec2 point : shape.outer) {
-            const Vec2 a=point+slide.offset+slide.direction*slide.range.first;
-            const Vec2 b=point+slide.offset+slide.direction*slide.range.second;
+            const Vec2 base=point+slide.offset;
+            const Vec2 a=base+slide.direction*slide.range.first;
+            const Vec2 b=base+slide.direction*slide.range.second;
             lo.x=min({lo.x,a.x,b.x}); lo.y=min({lo.y,a.y,b.y});
             hi.x=max({hi.x,a.x,b.x}); hi.y=max({hi.y,a.y,b.y});
+            const double across=dot2(normal,base);
+            normal_lo=min(normal_lo,across);
+            normal_hi=max(normal_hi,across);
         }
-        const Poly swept_bounds{{lo,{hi.x,lo.y},hi,{lo.x,hi.y}},{}};
+        optional<sweep::Sections> moving;
         vector<Interval> blocked;
         for (const auto& placed : prior) {
             if (min(z+height,placed.top())-max(z,placed.z)<=geometric_epsilon ||
-                !bbox_overlap2(swept_bounds,placed.poly(),0)) continue;
-            sweep::for_span_pairs(shape,placed.poly(),slide.direction,slide.offset,
+                lo.x>=placed.hi.x || hi.x<=placed.lo.x || lo.y>=placed.hi.y || hi.y<=placed.lo.y) continue;
+            const Vec2 mid=(placed.lo+placed.hi)*.5,half=(placed.hi-placed.lo)*.5;
+            const double center=dot2(normal,mid),radius=abs(normal.x)*half.x+abs(normal.y)*half.y;
+            if (center+radius<normal_lo-geometric_epsilon || center-radius>normal_hi+geometric_epsilon)
+                continue;
+            if (!moving) moving.emplace(shape,slide.direction,slide.offset);
+            sweep::Sections obstacle(placed.poly(),slide.direction,{0.,0.});
+            const bool entirely_blocked=sweep::for_span_pairs(*moving,obstacle,
                 [&](const sweep::Span& a,const sweep::Span& b,double slab_height) {
                     if (slab_height<=2.*guard) return false;
                     const auto ban=sweep::forbidden(a,b);
                     const double lo=ban.first+guard,hi=ban.second-guard;
+                    if (lo<slide.range.first && hi>slide.range.second) return true;
                     if ((guard==0. || lo<hi) && lo<slide.range.second && hi>slide.range.first)
                         blocked.emplace_back(lo,hi);
                     return false;
                 });
+            if (entirely_blocked) return {};
         }
         vector<Interval> free;
         auto [start,end]=slide.range;

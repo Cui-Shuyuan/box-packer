@@ -281,4 +281,62 @@ static bool contains_angle(const Angles& domain,double yaw) {
     });
 }
 
+// Restrict translations to the finite features before testing their contact
+// equation on the rail. For two circles, their tangent point is affine in the
+// translation at any exact root, so both arc bounds can constrain the rail.
+static bool finite_slide(Range& domain,const Relation& r,const Feature& m,const Feature& f,
+                         Rotation turn,Vec2 offset,Vec2 direction) {
+    const auto restrict=[&](double base,double rate,double lo,double hi) {
+        if (abs(rate)<=1e-14) {
+            const auto [a,b]=minmax({base+rate*domain.first,base+rate*domain.second});
+            return a<=hi && b>=lo;
+        }
+        const auto [a,b]=minmax({(lo-base)/rate,(hi-base)/rate});
+        domain.first=max(domain.first,a);
+        domain.second=min(domain.second,b);
+        return domain.first<=domain.second;
+    };
+    const auto segment=[&](Vec2 p,Vec2 velocity,const LineContact& line) {
+        const Vec2 edge=line.p1-line.p0;
+        const double length=len2(edge);
+        if (length<=geometric_epsilon) return false;
+        const Vec2 tangent=edge/length;
+        return restrict(dot2(tangent,p-line.p0),dot2(tangent,velocity),-margin,length+margin);
+    };
+    if (r.kind==Kind::arc_line) {
+        const Vec2 radial=f.line->normal*(-m.side);
+        if (!contact_events::within_arc(m,unrotate_vec2(radial,turn.c,turn.s))) return false;
+        return segment(offset+turn.apply(m.center)+radial*m.radius,direction,*f.line);
+    }
+    const Vec2 reverse=unrotate_vec2(direction*-1.,turn.c,turn.s);
+    if (r.kind==Kind::line_arc) {
+        const Vec2 radial=turn.apply(m.line->normal)*(-f.side);
+        if (!contact_events::within_arc(f,radial)) return false;
+        const Vec2 p=unrotate_vec2(f.center+radial*f.radius-offset,turn.c,turn.s);
+        return segment(p,reverse,*m.line);
+    }
+    if (r.kind==Kind::line_line) {
+        const Vec2 a=offset+turn.apply(m.line->p0),b=offset+turn.apply(m.line->p1);
+        const Vec2 normal=f.line->normal;
+        const double ga=dot2(normal,a)-f.line->offset,gb=dot2(normal,b)-f.line->offset;
+        if (abs(ga-gb)>2e-6+1e-9) return segment(ga<gb ? a : b,direction,*f.line);
+        const Vec2 tangent=perp_left(normal);
+        const auto [lo,hi]=minmax({dot2(tangent,a),dot2(tangent,b)});
+        const auto [left,right]=minmax({dot2(tangent,f.line->p0),dot2(tangent,f.line->p1)});
+        return restrict(0.,dot2(tangent,direction),left-hi-margin,right-lo+margin);
+    }
+    const Vec2 delta=f.center-offset-turn.apply(m.center);
+    const double k=m.radius/r.signed_radius;
+    const Vec2 local=m.center+unrotate_vec2(delta,turn.c,turn.s)*k;
+    const Vec2 world=f.center+delta*(k-1.);
+    // valid_contact accepts a small radius residual. Account for its
+    // amplification at the tangent point near concentric arcs.
+    const double local_slack=margin*(1.+abs(k))+2e-7*m.radius;
+    const double world_slack=margin*(1.+abs(k-1.))+2e-7*f.radius;
+    return restrict(local.x,reverse.x*k,m.lo.x-local_slack,m.hi.x+local_slack) &&
+           restrict(local.y,reverse.y*k,m.lo.y-local_slack,m.hi.y+local_slack) &&
+           restrict(world.x,-direction.x*(k-1.),f.lo.x-world_slack,f.hi.x+world_slack) &&
+           restrict(world.y,-direction.y*(k-1.),f.lo.y-world_slack,f.hi.y+world_slack);
+}
+
 } // namespace contact_paths

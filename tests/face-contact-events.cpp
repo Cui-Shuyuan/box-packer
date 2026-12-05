@@ -221,6 +221,13 @@ static void test_mixed_contact_envelopes() {
     Reachable blocked(catalog,square,{20.,20.},witnesses,occupied,no_support,0.);
     assert(blocked.pair_regions(0,5,{{0.,2*PI}}).empty());
     assert(blocked.center_region(0).empty());
+    CenterRegion left{},right{};
+    left.mask=1;
+    right.mask=2;
+    left.windows[0]=right.windows[1]={{0.,0.},{20.,20.}};
+    assert(blocked.shared_centers(0,5,left,right).empty());
+    assert(Reachable::center_possible(left,{4.,4.},.1));
+    assert(!Reachable::center_possible(left,{4.,4.},.7));
 }
 
 static void test_guarded_slide_sweep() {
@@ -233,6 +240,18 @@ static void test_guarded_slide_sweep() {
     assert(free.size()==2);
     assert(abs(free[0].second-(2.+guard))<1e-9);
     assert(abs(free[1].first-(6.-guard))<1e-9);
+}
+
+static void test_finite_second_contact() {
+    using namespace contact_paths;
+    const vector<ContactPrimitive> moving{CircleContact{{0.,0.},1.}};
+    const vector<ContactPrimitive> fixed{LineContact{{5.,0.},{5.,4.},{-1.,0.},-5.,0.}};
+    const Catalog catalog(moving,fixed);
+    const auto& relation=catalog.relations.front();
+    Range inside{0.,10.};
+    assert(finite_slide(inside,relation,catalog.moving[0],catalog.fixed[0],{}, {0.,2.},{1.,0.}));
+    Range outside{0.,10.};
+    assert(!finite_slide(outside,relation,catalog.moving[0],catalog.fixed[0],{}, {0.,6.},{1.,0.}));
 }
 
 static void test_single_contact_placement() {
@@ -285,5 +304,6 @@ int main() {
     face_tiling::test_contact_paths();
     face_tiling::test_mixed_contact_envelopes();
     face_tiling::test_guarded_slide_sweep();
+    face_tiling::test_finite_second_contact();
     face_tiling::test_single_contact_placement();
 }
