@@ -261,8 +261,9 @@ struct DistanceRange { double lo,hi; };
 static DistanceRange span_between(const Feature& a,const Feature& b) {
     const double x=max({0.,a.lo.x-b.hi.x,b.lo.x-a.hi.x});
     const double y=max({0.,a.lo.y-b.hi.y,b.lo.y-a.hi.y});
-    return {hypot(x,y),hypot(max(abs(a.lo.x-b.hi.x),abs(a.hi.x-b.lo.x)),
-                             max(abs(a.lo.y-b.hi.y),abs(a.hi.y-b.lo.y)))};
+    const double far_x=max(abs(a.lo.x-b.hi.x),abs(a.hi.x-b.lo.x));
+    const double far_y=max(abs(a.lo.y-b.hi.y),abs(a.hi.y-b.lo.y));
+    return {hypot(x,y),hypot(far_x,far_y)};
 }
 
 class Catalog {

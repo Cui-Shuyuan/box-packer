@@ -55,6 +55,60 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         erase_if(rectangles,[](const auto& box){return box.empty();});
         occupied.push_back(move(rectangles));
     }
+
+    // Conservative rail prefilter.  Inner rectangles are wholly contained in
+    // each real polygon, so an interval proved blocked with them is certainly
+    // blocked for the exact polygons.  The test never skips a possibly free
+    // translation; it only avoids exact span construction when every point on
+    // the requested rail is covered.
+    const auto rect_blocked_interval=[](const cavity_filter::Window& forbidden,
+                                        const Slide& slide)->optional<Interval> {
+        constexpr double guard=2e-6;
+        Interval range{slide.range.first,slide.range.second};
+        const auto clip_axis=[&](double low,double high,double start,double rate) {
+            if (rate==0.) return start>low && start<high;
+            double lo=(low-start)/rate,hi=(high-start)/rate;
+            if (lo>hi) swap(lo,hi);
+            range.first=max(range.first,lo+guard);
+            range.second=min(range.second,hi-guard);
+            return range.first<=range.second;
+        };
+        if (!clip_axis(forbidden.lo.x,forbidden.hi.x,slide.offset.x,slide.direction.x) ||
+            !clip_axis(forbidden.lo.y,forbidden.hi.y,slide.offset.y,slide.direction.y)) return nullopt;
+        return range;
+    };
+    const auto inner_cover_proves_blocked=[&](const vector<cavity_filter::Window>& moving_cover,
+                                              const Slide& slide,double z,double height) {
+        if (prior.empty() || moving_cover.empty()) return false;
+        inner_cover_slide_checks.fetch_add(1,memory_order_relaxed);
+        vector<Interval> blocked;
+        blocked.reserve(32);
+        for (size_t q=0;q<prior.size();++q) {
+            if (min(z+height,prior[q].top())-max(z,prior[q].z)<=geometric_epsilon) continue;
+            bool covers_rail=false;
+            cavity_filter::visit_forbidden(occupied[q],moving_cover,[&](auto window) {
+                const auto banned=rect_blocked_interval(window,slide);
+                if (!banned) return false;
+                covers_rail=banned->first<=slide.range.first && banned->second>=slide.range.second;
+                if (covers_rail) return true;
+                blocked.push_back(*banned);
+                return false;
+            });
+            if (covers_rail) {
+                inner_cover_slide_prunes.fetch_add(1,memory_order_relaxed);
+                return true;
+            }
+        }
+        if (blocked.empty()) return false;
+        auto merged=sweep::merge(move(blocked),true);
+        for (const auto& [lo,hi] : merged)
+            if (lo<=slide.range.first && hi>=slide.range.second) {
+                inner_cover_slide_prunes.fetch_add(1,memory_order_relaxed);
+                return true;
+            }
+        return false;
+    };
+
     const auto publish_finished=[&](auto ready) {
         for (auto it=groups->fallbacks.begin();it!=groups->fallbacks.end();) {
             const auto surface=it->first;
@@ -98,6 +152,18 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
     for (size_t fi=resume ? (*resume)[1] : 0;fi<shapes[type].size();++fi) {
         const auto& form=shapes[type][fi];
         if (groups && form.equivalent_flip) continue;
+        const auto unprepared_cover=groups && form.local_cover.empty()
+            ? cavity_filter::local_rectangles(form.poly,false) : vector<cavity_filter::Window>{};
+        const auto& local_cover=form.local_cover.empty() ? unprepared_cover : form.local_cover;
+        const auto fallback_hull=groups && form.support_hull.empty()
+            ? convex_hull_vertices(form.poly.outer) : vector<Vec2>{};
+        const auto& support_vertices=form.support_hull.empty() ? fallback_hull : form.support_hull;
+        map<pair<double,double>,vector<cavity_filter::Window>> rotated_covers;
+        const auto cover_at=[&](contact_events::Rotation turn)->const vector<cavity_filter::Window>& {
+            auto [entry,fresh]=rotated_covers.try_emplace({turn.c,turn.s});
+            if (fresh) entry->second=cavity_filter::rotate_cover(local_cover,turn.c,turn.s);
+            return entry->second;
+        };
         if (diagnostics) diagnostics->set_form(fi);
         auto typed=feature_contact_primitives(form);
         vector<ContactPrimitive> moving;
@@ -425,6 +491,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     if (!screen.rotated) screen.rotated=rotate(form.poly,turn.c,turn.s);
                     const auto& shape=*screen.rotated;
                     slide.range={coarse.front().first-margin,coarse.back().second+margin};
+                    if (inner_cover_proves_blocked(cover_at(turn),slide,z,form.height))
+                        return vector<Interval>{};
                     exact_contact_slides.fetch_add(1,memory_order_relaxed);
                     auto free=intersect_ranges(coarse,collision_free_ranges(shape,slide,z,form.height,prior,margin));
                     if (!free.empty() && z!=0.) {
@@ -530,8 +598,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             const size_t m=curved.size();
             optional<contact_paths::Reachable> reachable;
             if (groups && !circle && m>=2 && start[0]<=2)
-                reachable.emplace(catalog,form.poly,Vec2{width,depth},witnesses,blockers,
-                                  support_bounds,minimum_support);
+                reachable.emplace(catalog,support_vertices,Vec2{width,depth},
+                                  witnesses,blockers,support_bounds,minimum_support);
             if (reachable && start[0]<=1) {
                 vector<vector<size_t>> same_center(catalog.moving.size());
                 for (size_t k=0;k<m;++k) {
@@ -610,7 +678,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 for (const size_t id : curved) {
                     curved_index[id]=domains.size();
                     domains.push_back(first_contact(relations[id],moving_feature(id),fixed_feature(id),
-                                                    form.poly,room));
+                                                    support_vertices,room));
                 }
                 const auto direct_pair=[&](size_t i,size_t j){return fixes_translation(catalog,curved[i],curved[j]);};
                 const auto solve_local_triple=[&](const Angles& domain) {
@@ -671,7 +739,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         const Path path=between(catalog,a,b);
                         finite_span(domain,path,moving_feature(a),fixed_feature(a));
                         finite_span(domain,path,moving_feature(b),fixed_feature(b));
-                        clip_path(domain,path,form.poly,room,witnesses,blockers,support_bounds,minimum_support);
+                        clip_path(domain,path,support_vertices,room,witnesses,blockers,support_bounds,minimum_support);
                         if (domain.empty()) continue;
                         contact_paths_survived.fetch_add(1,memory_order_relaxed);
                         feasible_pose=false;
@@ -817,7 +885,9 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 Slide slide{q.normal*q.offset,perp_left(q.normal),{-infinity,infinity}};
                 const Poly shape=rotate(form.poly,lock.turn.c,lock.turn.s);
                 bool inside=true;
-                for (const Vec2 p : shape.outer) {
+                for (const Vec2 local : support_vertices) {
+                    const Vec2 p{lock.turn.c*local.x-lock.turn.s*local.y,
+                                 lock.turn.s*local.x+lock.turn.c*local.y};
                     const Vec2 base=p+slide.offset;
                     if (!clip(slide.range,base.x,slide.direction.x,0.,width) ||
                         !clip(slide.range,base.y,slide.direction.y,0.,depth)) {
@@ -835,7 +905,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     cursor.after={slot,fi,zi,3,i,support};
                     if (stop()) return candidates;
                     const double required=support_ratio*poly_area_abs(shape);
-                    if (!free) free=collision_free_ranges(shape,slide,z,form.height,prior);
+                    if (!free) {
+                        if (inner_cover_proves_blocked(cover_at(lock.turn),slide,z,form.height))
+                            break;
+                        free=collision_free_ranges(shape,slide,z,form.height,prior);
+                    }
                     if (free->empty()) break;
                     auto supported=support ?
                         sweep::covered_support(shape,prior[support-1].poly(),slide.direction,

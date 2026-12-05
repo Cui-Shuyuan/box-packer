@@ -12,6 +12,35 @@ static constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/
 #include "face_contact_events.hpp"
 #include "face_profile.hpp"
 
+static vector<Vec2> convex_hull_vertices(const vector<Vec2>& input) {
+    vector<Vec2> points=input;
+    sort(points.begin(),points.end(),[](Vec2 a,Vec2 b) {
+        return a.x<b.x || (a.x==b.x && a.y<b.y);
+    });
+    points.erase(unique(points.begin(),points.end(),[](Vec2 a,Vec2 b) {
+        return a.x==b.x && a.y==b.y;
+    }),points.end());
+    if (points.size()<3) return input;
+    const auto add=[](vector<Vec2>& chain,Vec2 p) {
+        while (chain.size()>=2) {
+            const Vec2 a=chain[chain.size()-2],b=chain.back();
+            const long double left=(static_cast<long double>(b.x)-a.x)*(static_cast<long double>(p.y)-a.y);
+            const long double right=(static_cast<long double>(b.y)-a.y)*(static_cast<long double>(p.x)-a.x);
+            const long double roundoff=8.L*numeric_limits<long double>::epsilon()*(abs(left)+abs(right));
+            if (left-right>=-roundoff) break;
+            chain.pop_back();
+        }
+        chain.push_back(p);
+    };
+    vector<Vec2> lower,upper;
+    for (const auto p : points) add(lower,p);
+    for (auto it=points.rbegin();it!=points.rend();++it) add(upper,*it);
+    lower.pop_back();
+    upper.pop_back();
+    lower.insert(lower.end(),upper.begin(),upper.end());
+    return lower.size()<input.size() ? lower : input;
+}
+
 using TileKey=vector<int64_t>;
 struct HashedTileKey {
     TileKey values;
@@ -65,6 +94,7 @@ struct Form {
     // means fall back to raw contour edges.
     shared_ptr<const ContourFeatureSet> contour_features;
     bool equivalent_flip=false;
+    vector<Vec2> support_hull; // convex outer vertices for support-function clips
 };
 struct FeatureContactSet {
     vector<ContactPrimitive> primitives;
@@ -487,6 +517,9 @@ struct Model {
     mutable atomic<uint64_t> contact_event_pairs{0},contact_event_circle_pairs{0},
         contact_event_triples{0},contact_event_candidates{0};
     mutable atomic<uint64_t> exact_contact_slides{0},surviving_contact_slides{0};
+    // Conservative collision prefilter: inner rectangles can prove that every
+    // translation on a rail is blocked without constructing exact polygon spans.
+    mutable atomic<uint64_t> inner_cover_slide_checks{0},inner_cover_slide_prunes{0};
     mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
     mutable atomic<uint64_t> contact_paths_started{0},contact_paths_survived{0},contact_path_roots{0};
     mutable atomic<uint64_t> mixed_paths_started{0},mixed_paths_survived{0};
@@ -784,7 +817,8 @@ struct Model {
     vector<Surface> walls;
     size_t quantity = 0;
 
-    explicit Model(const Problem& p,bool reuse_local_cover=false,bool query_cavity_constraints=false)
+    explicit Model(const Problem& p,bool reuse_local_cover=false,bool query_cavity_constraints=false,
+                   bool prepare_contact_groups=false)
         : input(p), width(p.boxL), depth(p.boxW),
           thickness(p.parts.empty() ? 0 : p.parts.front().versions.front().shape.height),
           ratio(p.cfg.extra.at("min_face_overlap_ratio").n(.5)),
@@ -980,8 +1014,12 @@ struct Model {
             }
             if (fitted_contact_bands)
                 for (auto& form : options) form.fitted=anchor_faces(form.poly,true);
-            if (local_rect_cover)
-                for (auto& form : options) form.local_cover=cavity_filter::local_rectangles(form.poly,shape.kind==ShapeDef::Kind::Box);
+            for (auto& form : options) {
+                if (prepare_contact_groups) form.support_hull=convex_hull_vertices(form.poly.outer);
+                if (local_rect_cover || prepare_contact_groups)
+                    form.local_cover=cavity_filter::local_rectangles(
+                        form.poly,shape.kind==ShapeDef::Kind::Box);
+            }
             at_floor_only.push_back(!layered || part.original_part.at("floor_only").b(false));
             quantity += part.quantity;
         }
@@ -7757,7 +7795,7 @@ static int hardest_first_context_switch_search(Model& model,const Problem& pb,co
 static int run(const Problem& pb, const CliOptions& opts, const string& checkpoint) {
     if (!opts.ignore_types.empty() || opts.reuse_adjusted_checkpoint)
         throw runtime_error("UNSUPPORTED: face-tiling requires the same complete input");
-    Model model(pb,opts.local_rect_cover,opts.cavity_constraints);
+    Model model(pb,opts.local_rect_cover,opts.cavity_constraints,opts.contact_groups);
     if (opts.contact_events) {
         if (!model.nominal_three_contacts || !model.batch_by_part)
             throw runtime_error("INVALID: --contact-events requires nominal three-contact part batching");
@@ -8087,6 +8125,8 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                 {"fixed_angle_pairs",model.contact_event_pairs.load(memory_order_relaxed)},
                 {"exact_slide_sweeps",model.exact_contact_slides.load(memory_order_relaxed)},
                 {"surviving_exact_slides",model.surviving_contact_slides.load(memory_order_relaxed)},
+                {"inner_cover_slide_checks",static_cast<int64_t>(model.inner_cover_slide_checks.load(memory_order_relaxed))},
+                {"inner_cover_slide_prunes",static_cast<int64_t>(model.inner_cover_slide_prunes.load(memory_order_relaxed))},
                 {"circle_center_pairs",model.contact_event_circle_pairs.load(memory_order_relaxed)},
                 {"angular_triples",model.contact_event_triples.load(memory_order_relaxed)},
                 {"accepted_poses",model.contact_event_candidates.load(memory_order_relaxed)}};

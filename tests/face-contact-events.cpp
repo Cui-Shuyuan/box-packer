@@ -184,6 +184,28 @@ static void test_contact_paths() {
     assert(same_pose.empty());
 }
 
+static void test_support_hull_preserves_extrema() {
+    const vector<Vec2> square{{0.,0.},{1.,0.},{1.,1.},{0.,1.}};
+    auto points=square;
+    points.insert(points.end(),{{.5,.5},{.7,.6},{.5,0.},{1.,1.}});
+    const auto hull=convex_hull_vertices(points);
+    assert(hull.size()<points.size());
+    for (const auto corner : square)
+        assert(any_of(hull.begin(),hull.end(),[&](Vec2 p){return p.x==corner.x && p.y==corner.y;}));
+    points={{0.,0.},{1.,-1e-13},{2.,0.},{2.,1.},{0.,1.},{1.,.5}};
+    const auto nearly_flat=convex_hull_vertices(points);
+    for (int i=0;i<128;++i) {
+        const double yaw=2.*PI*i/128.;
+        const Vec2 axis{cos(yaw),sin(yaw)};
+        const auto support=[&](const vector<Vec2>& vertices) {
+            double maximum=-numeric_limits<double>::infinity();
+            for (auto p : vertices) maximum=max(maximum,dot2(p,axis));
+            return maximum;
+        };
+        assert(support(nearly_flat)==support(points));
+    }
+}
+
 static void test_mixed_contact_envelopes() {
     using namespace contact_paths;
     const vector<ContactPrimitive> moving{
@@ -218,7 +240,7 @@ static void test_mixed_contact_envelopes() {
     const Poly square{{{0,0},{4,0},{4,4},{0,4}},{}};
     const vector<Vec2> witnesses{{2,2}};
     const vector<Window> occupied{{{-.1,-.1},{20.1,20.1}}},no_support;
-    Reachable blocked(catalog,square,{20.,20.},witnesses,occupied,no_support,0.);
+    Reachable blocked(catalog,square.outer,{20.,20.},witnesses,occupied,no_support,0.);
     assert(blocked.pair_regions(0,5,{{0.,2*PI}}).empty());
     assert(blocked.center_region(0).empty());
     CenterRegion left{},right{};
@@ -302,6 +324,7 @@ int main() {
     face_tiling::test_contact_groups();
     face_tiling::test_flip_equivalence();
     face_tiling::test_contact_paths();
+    face_tiling::test_support_hull_preserves_extrema();
     face_tiling::test_mixed_contact_envelopes();
     face_tiling::test_guarded_slide_sweep();
     face_tiling::test_finite_second_contact();
