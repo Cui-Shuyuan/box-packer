@@ -4,6 +4,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         PlacementCursor& cursor,chrono::steady_clock::time_point slice_end,
         WorkerProfile* profile,PlacementDiagnostics* diagnostics) const {
     vector<Tile> candidates;
+    unordered_set<uint64_t> accepted_pose_keys;
     if (cursor.finished) return candidates;
     const auto resume=cursor.positioned ? optional(cursor.after) : nullopt;
     const size_t slot=cursor.after[0];
@@ -55,6 +56,65 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         erase_if(rectangles,[](const auto& box){return box.empty();});
         occupied.push_back(move(rectangles));
     }
+
+    // Conservative rail prefilter.  Inner rectangles are wholly contained in
+    // each real polygon, so an interval proved blocked with them is certainly
+    // blocked for the exact polygons.  The test never skips a possibly free
+    // translation; it only avoids exact span construction when every point on
+    // the requested rail is covered.
+    const auto rect_blocked_interval=[](const cavity_filter::Window& moving,
+                                        const cavity_filter::Window& fixed,
+                                        const Slide& slide)->optional<Interval> {
+        constexpr double safety=2e-6;
+        constexpr double cover_margin=2e-6;
+        Interval range{slide.range.first,slide.range.second};
+        auto clip_axis=[&](double moving_lo,double moving_hi,double fixed_lo,double fixed_hi,
+                           double start,double rate)->bool {
+            if (fabs(rate)<=geometric_epsilon)
+                return start+moving_lo<fixed_hi-cover_margin &&
+                       start+moving_hi>fixed_lo+cover_margin;
+            double lo=(fixed_lo+cover_margin-start-moving_hi)/rate;
+            double hi=(fixed_hi-cover_margin-start-moving_lo)/rate;
+            if (lo>hi) swap(lo,hi);
+            lo+=safety; hi-=safety;
+            if (hi<lo) return false;
+            range.first=max(range.first,lo);
+            range.second=min(range.second,hi);
+            return range.first<=range.second;
+        };
+        if (!clip_axis(moving.lo.x,moving.hi.x,fixed.lo.x,fixed.hi.x,
+                       slide.offset.x,slide.direction.x)) return nullopt;
+        if (!clip_axis(moving.lo.y,moving.hi.y,fixed.lo.y,fixed.hi.y,
+                       slide.offset.y,slide.direction.y)) return nullopt;
+        return range;
+    };
+    const auto inner_cover_proves_blocked=[&](const Form& form,const Poly& shape,const Slide& slide,
+                                              pair<double,double> turn_key,
+                                              double z,double height)->bool {
+        inner_cover_slide_checks.fetch_add(1,memory_order_relaxed);
+        if (prior.empty()) return false;
+        const auto moving_cover=cavity_filter::rotate_cover(
+            form.local_cover,turn_key.first,turn_key.second);
+        if (moving_cover.empty()) return false;
+        vector<Interval> blocked;
+        blocked.reserve(32);
+        for (size_t q=0;q<prior.size();++q) {
+            if (min(z+height,prior[q].top())-max(z,prior[q].z)<=geometric_epsilon) continue;
+            for (const auto& fixed : occupied[q]) for (const auto& moving : moving_cover) {
+                if (auto banned=rect_blocked_interval(moving,fixed,slide))
+                    blocked.push_back(*banned);
+            }
+        }
+        if (blocked.empty()) return false;
+        auto merged=sweep::merge(move(blocked),true);
+        for (const auto& [lo,hi] : merged)
+            if (lo<=slide.range.first+1e-7 && hi>=slide.range.second-1e-7) {
+                inner_cover_slide_prunes.fetch_add(1,memory_order_relaxed);
+                return true;
+            }
+        return false;
+    };
+
     const auto publish_finished=[&](auto ready) {
         for (auto it=groups->fallbacks.begin();it!=groups->fallbacks.end();) {
             const auto surface=it->first;
@@ -210,6 +270,26 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     const auto distance=gap(r,turn,origin);
                     if (!distance || *distance < -contact_epsilon) return;
                     add_contact(r,max(0.,*distance));
+                }
+                if (groups) {
+                    // Different contact pairs routinely reconstruct the same
+                    // physical pose. Active-contact validation is pair-local,
+                    // but everything after this point is a pure function of the
+                    // physical pose, so one processed copy is enough.
+                    auto mix=[&](uint64_t h,uint64_t v) {
+                        h^=v+0x9e3779b97f4a7c15ULL+(h<<6)+(h>>2);
+                        h*=1099511628211ULL; return h^(h>>29);
+                    };
+                    uint64_t pose_key=1469598103934665603ULL;
+                    auto add=[&](int64_t v) { pose_key=mix(pose_key,static_cast<uint64_t>(v)); };
+                    add(static_cast<int64_t>(type));
+                    add(static_cast<int64_t>(fi));
+                    add(static_cast<int64_t>(llround(z*1e6)));
+                    add(static_cast<int64_t>(llround(turn.c*1e12)));
+                    add(static_cast<int64_t>(llround(turn.s*1e12)));
+                    add(static_cast<int64_t>(llround(origin.x*1e6)));
+                    add(static_cast<int64_t>(llround(origin.y*1e6)));
+                    if (!accepted_pose_keys.insert(pose_key).second) return;
                 }
                 Poly poly=rotate(form.poly,turn.c,turn.s);
                 for (auto& point : poly.outer) point=point+origin;
@@ -426,6 +506,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     const auto& shape=*screen.rotated;
                     slide.range={coarse.front().first-margin,coarse.back().second+margin};
                     exact_contact_slides.fetch_add(1,memory_order_relaxed);
+                    if (groups && inner_cover_proves_blocked(form,shape,slide,{turn.c,turn.s},z,form.height))
+                        return vector<Interval>{};
                     auto free=intersect_ranges(coarse,collision_free_ranges(shape,slide,z,form.height,prior,margin));
                     if (!free.empty() && z!=0.) {
                         vector<Interval> supported;
@@ -530,8 +612,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             const size_t m=curved.size();
             optional<contact_paths::Reachable> reachable;
             if (groups && !circle && m>=2 && start[0]<=2)
-                reachable.emplace(catalog,form.poly,Vec2{width,depth},witnesses,blockers,
-                                  support_bounds,minimum_support);
+                reachable.emplace(catalog,form.poly,form.support_hull,Vec2{width,depth},
+                                  witnesses,blockers,support_bounds,minimum_support);
             if (reachable && start[0]<=1) {
                 vector<vector<size_t>> same_center(catalog.moving.size());
                 for (size_t k=0;k<m;++k) {
@@ -610,7 +692,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 for (const size_t id : curved) {
                     curved_index[id]=domains.size();
                     domains.push_back(first_contact(relations[id],moving_feature(id),fixed_feature(id),
-                                                    form.poly,room));
+                                                    form.support_hull,room));
                 }
                 const auto direct_pair=[&](size_t i,size_t j){return fixes_translation(catalog,curved[i],curved[j]);};
                 const auto solve_local_triple=[&](const Angles& domain) {
@@ -671,7 +753,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         const Path path=between(catalog,a,b);
                         finite_span(domain,path,moving_feature(a),fixed_feature(a));
                         finite_span(domain,path,moving_feature(b),fixed_feature(b));
-                        clip_path(domain,path,form.poly,room,witnesses,blockers,support_bounds,minimum_support);
+                        clip_path(domain,path,form.support_hull,room,witnesses,blockers,support_bounds,minimum_support);
                         if (domain.empty()) continue;
                         contact_paths_survived.fetch_add(1,memory_order_relaxed);
                         feasible_pose=false;
@@ -817,7 +899,9 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 Slide slide{q.normal*q.offset,perp_left(q.normal),{-infinity,infinity}};
                 const Poly shape=rotate(form.poly,lock.turn.c,lock.turn.s);
                 bool inside=true;
-                for (const Vec2 p : shape.outer) {
+                for (const Vec2 local : form.support_hull) {
+                    const Vec2 p{lock.turn.c*local.x-lock.turn.s*local.y,
+                                 lock.turn.s*local.x+lock.turn.c*local.y};
                     const Vec2 base=p+slide.offset;
                     if (!clip(slide.range,base.x,slide.direction.x,0.,width) ||
                         !clip(slide.range,base.y,slide.direction.y,0.,depth)) {
@@ -835,7 +919,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     cursor.after={slot,fi,zi,3,i,support};
                     if (stop()) return candidates;
                     const double required=support_ratio*poly_area_abs(shape);
-                    if (!free) free=collision_free_ranges(shape,slide,z,form.height,prior);
+                    if (!free) {
+                        if (inner_cover_proves_blocked(form,shape,slide,{lock.turn.c,lock.turn.s},z,form.height))
+                            break;
+                        free=collision_free_ranges(shape,slide,z,form.height,prior);
+                    }
                     if (free->empty()) break;
                     auto supported=support ?
                         sweep::covered_support(shape,prior[support-1].poly(),slide.direction,

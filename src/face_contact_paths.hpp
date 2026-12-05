@@ -20,10 +20,9 @@ struct Wave {
     Wave operator+(Wave b) const { return {base+b.base,c+b.c,s+b.s}; }
     Wave operator*(double k) const { return {base*k,c*k,s*k}; }
 
-    Range extent(Range domain) const {
+    Range extent(Range domain,double radius) const {
         const double a=at(domain.first),b=at(domain.second);
         double lo=min(a,b),hi=max(a,b);
-        const double radius=hypot(c,s);
         const double peak=wrap_angle_0_2pi(atan2(s,c));
         const double trough=wrap_angle_0_2pi(peak+PI);
         if (peak>=domain.first && peak<=domain.second) hi=max(hi,base+radius);
@@ -31,8 +30,12 @@ struct Wave {
         return {lo,hi};
     }
 
+    Range extent(Range domain) const {
+        return extent(domain,sqrt(c*c+s*s));
+    }
+
     void roots(double value,vector<double>& out) const {
-        const double radius=hypot(c,s);
+        const double radius=sqrt(c*c+s*s);
         if (radius<=1e-12 || abs(value-base)>radius+1e-10) return;
         const double peak=atan2(s,c);
         const double angle=acos(clamp((value-base)/radius,-1.,1.));
@@ -76,8 +79,15 @@ static Angles intersection(const Angles& a,const Angles& b) {
 
 static void clip(Angles& domain,Wave wave,double lo,double hi) {
     Angles kept;
+    const double radius=sqrt(wave.c*wave.c+wave.s*wave.s);
+    const double outer_lo=wave.base-radius,outer_hi=wave.base+radius;
     for (auto range : domain) {
-        const auto [minimum,maximum]=wave.extent(range);
+        if (outer_hi<lo || outer_lo>hi) continue;
+        if (outer_lo>=lo && outer_hi<=hi) {
+            kept.push_back(range);
+            continue;
+        }
+        const auto [minimum,maximum]=wave.extent(range,radius);
         if (maximum<lo || minimum>hi) continue;
         if (minimum>=lo && maximum<=hi) {
             kept.push_back(range);
@@ -119,12 +129,12 @@ static Angles arc_angles(const Relation& r,const Feature& m,const Feature& f) {
 // With one arc held against a finite line, translation along that line is
 // still free. Each body point must be able to reach the box while it slides.
 static Angles first_contact(const Relation& r,const Feature& m,const Feature& f,
-                            const Poly& shape,Vec2 room) {
+                            const vector<Vec2>& support_vertices,Vec2 room) {
     Angles angles=arc_angles(r,m,f);
     if (r.kind!=Kind::arc_line) return angles;
     const Vec2 offset=f.line->normal*r.signed_radius;
     const Vec2 a=f.line->p0+offset,b=f.line->p1+offset;
-    for (const Vec2 point : shape.outer) {
+    for (const Vec2 point : support_vertices) {
         if (angles.empty()) break;
         const auto relative=Path{}.point(point-m.center);
         clip(angles,relative.x,-max(a.x,b.x)-margin,room.x-min(a.x,b.x)+margin);
@@ -236,10 +246,10 @@ static void remove_rectangle(Angles& domain,Path point,Window occupied) {
     domain=move(remaining);
 }
 
-static void clip_path(Angles& domain,Path path,const Poly& shape,Vec2 room,
+static void clip_path(Angles& domain,Path path,const vector<Vec2>& support_vertices,Vec2 room,
                       const vector<Vec2>& witnesses,const vector<Window>& blockers,
                       const vector<Window>& supports,double support_area) {
-    for (const Vec2 p : shape.outer) {
+    for (const Vec2 p : support_vertices) {
         if (domain.empty()) return;
         const auto point=path.point(p);
         clip(domain,point.x,-margin,room.x+margin);
@@ -247,7 +257,7 @@ static void clip_path(Angles& domain,Path path,const Poly& shape,Vec2 room,
     }
     if (!supports.empty()) erase_if(domain,[&](Range angles) {
         Window sweep{{room.x,room.y},{0.,0.}};
-        for (const auto p : shape.outer) {
+        for (const auto p : support_vertices) {
             const auto extent=path.point(p).extent(angles);
             sweep.lo={min(sweep.lo.x,extent.lo.x),min(sweep.lo.y,extent.lo.y)};
             sweep.hi={max(sweep.hi.x,extent.hi.x),max(sweep.hi.y,extent.hi.y)};

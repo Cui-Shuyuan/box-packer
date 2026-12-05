@@ -177,6 +177,7 @@ class Reachable {
 
     const Catalog& catalog;
     const Poly& shape;
+    const vector<Vec2>& support_vertices;
     Vec2 room;
     const vector<Vec2>& witnesses;
     const vector<Window>& blockers;
@@ -213,7 +214,7 @@ class Reachable {
         const double inf=numeric_limits<double>::infinity();
         Vec2 earliest_min{inf,inf},latest_max{-inf,-inf};
         h.footprint={{inf,inf},{-inf,-inf}};
-        for (const Vec2 p : shape.outer) {
+        for (const Vec2 p : support_vertices) {
             const auto w=rotate(point(p),h).window();
             h.footprint=cover(h.footprint,w);
             earliest_min={min(earliest_min.x,w.hi.x),min(earliest_min.y,w.hi.y)};
@@ -368,9 +369,11 @@ class Reachable {
     }
 
 public:
-    Reachable(const Catalog& catalog,const Poly& shape,Vec2 room,const vector<Vec2>& witnesses,
+    Reachable(const Catalog& catalog,const Poly& shape,const vector<Vec2>& support_vertices,
+              Vec2 room,const vector<Vec2>& witnesses,
               const vector<Window>& blockers,const vector<Window>& supports,double support_area)
-        : catalog(catalog),shape(shape),room(room),witnesses(witnesses),blockers(blockers),supports(supports),
+        : catalog(catalog),shape(shape),support_vertices(support_vertices),room(room),
+          witnesses(witnesses),blockers(blockers),supports(supports),
           support_area(support_area),headings(node_count),anchors(catalog.relations.size()) {
         for (size_t id=0;id<catalog.relations.size();++id) {
             const auto& r=catalog.relations[id];

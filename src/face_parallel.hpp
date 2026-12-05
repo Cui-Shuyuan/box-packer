@@ -358,7 +358,11 @@ static DfsResult search_first(const Model& model,GlobalVisited& visited,vector<L
                         deferred_parts.contains(model.lazy_type_order[task.cursor.after[0]]);
                     if (rotate_parts) ++worker.part_batches[model.lazy_type_order[task.cursor.after[0]]];
                     bool interrupted=false;
-                    const auto slice_end=rotate_parts ? Clock::now()+chrono::seconds(2) : Clock::time_point::max();
+                    // Contact-event generation rebuilds a path/catalog workspace
+                    // at each resume. Let it run to a natural candidate batch
+                    // boundary instead of slicing every two seconds.
+                    const auto slice_end=rotate_parts && !model.use_contact_events
+                        ? Clock::now()+chrono::seconds(2) : Clock::time_point::max();
                     auto children=model.placements(parent,worker.equations,deadline,&interrupted,&stop,
                                                   false,model.uses_cursor() ? &task.cursor : nullptr,slice_end,
                                                   &cavity_memo,profile);

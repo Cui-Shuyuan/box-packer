@@ -12,6 +12,30 @@ static constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/
 #include "face_contact_events.hpp"
 #include "face_profile.hpp"
 
+static vector<Vec2> convex_hull_vertices(const vector<Vec2>& input) {
+    vector<Vec2> points=input;
+    sort(points.begin(),points.end(),[](Vec2 a,Vec2 b) {
+        return a.x<b.x || (a.x==b.x && a.y<b.y);
+    });
+    points.erase(unique(points.begin(),points.end(),[](Vec2 a,Vec2 b) {
+        return dist2(a,b)<=1e-18;
+    }),points.end());
+    if (points.size()<3) return input;
+    vector<Vec2> hull;
+    auto add=[&](Vec2 p) {
+        while (hull.size()>=2) {
+            const Vec2 a=hull[hull.size()-2],b=hull.back();
+            if (cross2(b-a,p-b)>1e-12) break;
+            hull.pop_back();
+        }
+        hull.push_back(p);
+    };
+    for (Vec2 p : points) add(p);
+    for (size_t i=points.size()-1;i>0;--i) add(points[i-1]);
+    if (hull.size()>1) hull.pop_back();
+    return hull.size()>=3 ? hull : input;
+}
+
 using TileKey=vector<int64_t>;
 struct HashedTileKey {
     TileKey values;
@@ -65,6 +89,7 @@ struct Form {
     // means fall back to raw contour edges.
     shared_ptr<const ContourFeatureSet> contour_features;
     bool equivalent_flip=false;
+    vector<Vec2> support_hull; // convex outer vertices for support-function clips
 };
 struct FeatureContactSet {
     vector<ContactPrimitive> primitives;
@@ -487,6 +512,9 @@ struct Model {
     mutable atomic<uint64_t> contact_event_pairs{0},contact_event_circle_pairs{0},
         contact_event_triples{0},contact_event_candidates{0};
     mutable atomic<uint64_t> exact_contact_slides{0},surviving_contact_slides{0};
+    // Conservative collision prefilter: inner rectangles can prove that every
+    // translation on a rail is blocked without constructing exact polygon spans.
+    mutable atomic<uint64_t> inner_cover_slide_checks{0},inner_cover_slide_prunes{0};
     mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
     mutable atomic<uint64_t> contact_paths_started{0},contact_paths_survived{0},contact_path_roots{0};
     mutable atomic<uint64_t> mixed_paths_started{0},mixed_paths_survived{0};
@@ -980,8 +1008,14 @@ struct Model {
             }
             if (fitted_contact_bands)
                 for (auto& form : options) form.fitted=anchor_faces(form.poly,true);
-            if (local_rect_cover)
-                for (auto& form : options) form.local_cover=cavity_filter::local_rectangles(form.poly,shape.kind==ShapeDef::Kind::Box);
+            for (auto& form : options)
+                form.support_hull=convex_hull_vertices(form.poly.outer);
+            // Keep an inner rectangle cover for every form. Candidate
+            // generation uses it for the conservative rail collision prefilter;
+            // the cavity screen also reuses it when enabled.
+            for (auto& form : options)
+                form.local_cover=cavity_filter::local_rectangles(
+                    form.poly,shape.kind==ShapeDef::Kind::Box);
             at_floor_only.push_back(!layered || part.original_part.at("floor_only").b(false));
             quantity += part.quantity;
         }
@@ -7770,6 +7804,13 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         }
         model.use_contact_events=true;
         model.use_contact_groups=opts.contact_groups;
+        // The polynomial collision path builds a fitted profile per new
+        // heading. For the contact-event backend that is both expensive and
+        // redundant: exact polygon collision is authoritative and faster for
+        // the one-off candidate poses. Keep it available when explicitly
+        // requested in the input.
+        if (!pb.cfg.extra.has("polynomial_collision"))
+            model.polynomial_collision=false;
     }
     if (opts.hardest_first) {
         if (opts.hardest_first_context_switch)
@@ -8087,6 +8128,8 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                 {"fixed_angle_pairs",model.contact_event_pairs.load(memory_order_relaxed)},
                 {"exact_slide_sweeps",model.exact_contact_slides.load(memory_order_relaxed)},
                 {"surviving_exact_slides",model.surviving_contact_slides.load(memory_order_relaxed)},
+                {"inner_cover_slide_checks",static_cast<int64_t>(model.inner_cover_slide_checks.load(memory_order_relaxed))},
+                {"inner_cover_slide_prunes",static_cast<int64_t>(model.inner_cover_slide_prunes.load(memory_order_relaxed))},
                 {"circle_center_pairs",model.contact_event_circle_pairs.load(memory_order_relaxed)},
                 {"angular_triples",model.contact_event_triples.load(memory_order_relaxed)},
                 {"accepted_poses",model.contact_event_candidates.load(memory_order_relaxed)}};
