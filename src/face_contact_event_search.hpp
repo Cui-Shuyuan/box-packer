@@ -13,6 +13,17 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
     if (use_contact_groups && !cursor.contact_group_workspace)
         cursor.contact_group_workspace=make_shared<contact_groups::Workspace>();
     auto* groups=cursor.contact_group_workspace.get();
+    struct ContactWork {
+        const Model& model;
+        uint64_t proposals=0,blocked=0,fit_checks=0,fit_reuses=0,paths_blocked=0;
+        ~ContactWork() {
+            model.contact_pose_proposals.fetch_add(proposals,memory_order_relaxed);
+            model.contact_pose_screened.fetch_add(blocked,memory_order_relaxed);
+            model.contact_pose_fits.fetch_add(fit_checks,memory_order_relaxed);
+            model.contact_pose_fit_reuses.fetch_add(fit_reuses,memory_order_relaxed);
+            model.contact_path_collision_prunes.fetch_add(paths_blocked,memory_order_relaxed);
+        }
+    } work{*this};
     set<TileKey> emitted;
     bool worked=false;
     const auto stop=[&] {
@@ -172,10 +183,21 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             moving.emplace_back(LineContact{side.a,side.b,side.normal,side.offset,0.});
 
         const auto moving_ids=groups ? contact_groups::feature_ids(moving) : vector<size_t>{};
-        vector<Vec2> witnesses;
-        if (groups) for (const auto& box : cavity_filter::local_rectangles(form.poly,false)) {
-            if (witnesses.size()==3) break;
-            if (!box.padded(-cavity_filter::margin).empty()) witnesses.push_back((box.lo+box.hi)*.5);
+        vector<Vec2> witnesses,interior_points;
+        if (groups) for (const auto& box : local_cover) {
+            const auto inner=box.padded(-2*cavity_filter::margin);
+            if (inner.empty()) continue;
+            const Vec2 center=(inner.lo+inner.hi)*.5;
+            if (witnesses.size()<3) witnesses.push_back(center);
+            interior_points.push_back(center);
+            // Large panels can cross an obstacle far from their centre.
+            const Vec2 quarter=(inner.hi-inner.lo)*.25;
+            if (interior_points.size()<=16) {
+                interior_points.push_back(center-quarter);
+                interior_points.push_back(center+quarter);
+                interior_points.push_back(center+Vec2{quarter.x,-quarter.y});
+                interior_points.push_back(center+Vec2{-quarter.x,quarter.y});
+            }
         }
         vector<double> levels{0.};
         for (const auto& tile : prior) {
@@ -230,6 +252,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             if (groups) for (size_t i=0;i<prior.size();++i)
                 if (min(z+form.height,prior[i].top())-max(z,prior[i].z)>geometric_epsilon)
                     blockers.insert(blockers.end(),occupied[i].begin(),occupied[i].end());
+            const contact_paths::InteriorBlockers interior(blockers,{width,depth});
+            // Cache geometry only. The same pose can come from different
+            // numbered contacts, which still need independent scoring.
+            constexpr size_t fit_cache_limit=4096;
+            map<array<double,4>,bool> fit_cache;
             const auto number=[&](const contact_events::Relation& r) -> contact_groups::Number {
                 return {moving_ids[r.moving],fixed_ids[r.fixed],
                         catalog.moving[r.moving].side,catalog.fixed[r.fixed].side};
@@ -262,9 +289,16 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 }
             };
             const auto accept=[&](contact_events::Rotation turn,Vec2 origin) {
+                ProfileScope pose(profile,ProfilePhase::pose_validation);
+                ++work.proposals;
                 if (!isfinite(origin.x) || !isfinite(origin.y) ||
                     !isfinite(turn.c) || !isfinite(turn.s)) return;
                 if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseAttempt);
+                if (groups && interior.blocks_pose(turn,origin,interior_points)) {
+                    if (diagnostics) diagnostics->bump(PlacementRejectReason::PoseCavityReject);
+                    ++work.blocked;
+                    return;
+                }
                 using contact_groups::contact_epsilon;
                 map<contact_groups::Number,double> constraints;
                 const auto add_contact=[&](const auto& r,double distance) {
@@ -289,7 +323,18 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 if (tile.lo.x<-geometric_epsilon || tile.lo.y<-geometric_epsilon ||
                     tile.hi.x>width+geometric_epsilon || tile.hi.y>depth+geometric_epsilon) return;
                 if (groups) {
-                    if (!fits(tile,prior,true,profile,diagnostics)) return;
+                    const array fit_key{origin.x,origin.y,turn.c,turn.s};
+                    const auto known=fit_cache.find(fit_key);
+                    bool fits_here;
+                    if (known!=fit_cache.end()) {
+                        ++work.fit_reuses;
+                        fits_here=known->second;
+                    } else {
+                        ++work.fit_checks;
+                        fits_here=fits(tile,prior,true,profile,diagnostics);
+                        if (fit_cache.size()<fit_cache_limit) fit_cache.emplace(fit_key,fits_here);
+                    }
+                    if (!fits_here) return;
                     // Use every real physical touch, independent of which
                     // two or three equations happened to construct the pose.
                     vector<pair<size_t,double>> open_faces;
@@ -599,7 +644,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             optional<contact_paths::Reachable> reachable;
             if (groups && !circle && m>=2 && start[0]<=2)
                 reachable.emplace(catalog,support_vertices,Vec2{width,depth},
-                                  witnesses,blockers,support_bounds,minimum_support);
+                                  interior_points,interior,support_bounds,minimum_support);
             if (reachable && start[0]<=1) {
                 vector<vector<size_t>> same_center(catalog.moving.size());
                 for (size_t k=0;k<m;++k) {
@@ -741,6 +786,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         finite_span(domain,path,moving_feature(b),fixed_feature(b));
                         clip_path(domain,path,support_vertices,room,witnesses,blockers,support_bounds,minimum_support);
                         if (domain.empty()) continue;
+                        const auto possible=interior.possible_angles(domain,path,interior_points);
+                        if (possible.empty()) {
+                            ++work.paths_blocked;
+                            continue;
+                        }
                         contact_paths_survived.fetch_add(1,memory_order_relaxed);
                         feasible_pose=false;
                         const auto emit_on_path=[&](double angle) {
@@ -756,8 +806,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         vector<double> nearest;
                         optional<vector<Region>> mixed;
                         for (const auto& range : domain) {
-                            nearest.push_back(range.first);
-                            nearest.push_back(range.second);
+                            if (contains_angle(possible,range.first)) nearest.push_back(range.first);
+                            if (contains_angle(possible,range.second)) nearest.push_back(range.second);
                         }
                         for (size_t k=0;k<m;++k) {
                             if (k==i || k==j || (k<j && direct_pair(i,k)) || (k<i && direct_pair(j,k)))
@@ -779,7 +829,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                                     if (!mixed->empty())
                                         mixed_paths_survived.fetch_add(1,memory_order_relaxed);
                                 }
-                                local_domain=reachable->next(c,*mixed,local_domain);
+                                local_domain=intersection(possible,reachable->next(c,*mixed,local_domain));
                                 if (!local_domain.empty()) solve_local_triple(local_domain);
                                 continue;
                             }
@@ -787,7 +837,9 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                             if (local_domain.empty()) continue;
                             const auto wave=arc_clearance(path,relations[c],moving_feature(c),fixed_feature(c));
                             vector<double> roots;
-                            const bool crosses=any_of(local_domain.begin(),local_domain.end(),[&](Range range) {
+                            const auto root_domain=intersection(local_domain,possible);
+                            if (root_domain.empty()) continue;
+                            const bool crosses=any_of(root_domain.begin(),root_domain.end(),[&](Range range) {
                                 const auto [lo,hi]=wave.extent(range);
                                 return lo<=margin && hi>=-margin;
                             });
@@ -796,15 +848,15 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                                 wave.roots(0.,roots);
                             }
                             for (double angle : roots)
-                                if (contains_angle(local_domain,angle)) {
+                                if (contains_angle(root_domain,angle)) {
                                     contact_path_roots.fetch_add(1,memory_order_relaxed);
                                     emit_on_path(angle);
                                 }
                             for (auto [lo,hi] : local_domain) {
-                                nearest.push_back(lo);
-                                nearest.push_back(hi);
+                                if (contains_angle(possible,lo)) nearest.push_back(lo);
+                                if (contains_angle(possible,hi)) nearest.push_back(hi);
                                 const double minimum=wrap_angle_0_2pi(atan2(wave.s,wave.c)+PI);
-                                if (minimum>lo && minimum<hi && wave.at(minimum)>=0.)
+                                if (minimum>lo && minimum<hi && contains_angle(possible,minimum) && wave.at(minimum)>=0.)
                                     nearest.push_back(minimum);
                             }
                         }

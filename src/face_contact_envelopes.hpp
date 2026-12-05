@@ -179,7 +179,7 @@ class Reachable {
     const vector<Vec2>& support_vertices;
     Vec2 room;
     const vector<Vec2>& witnesses;
-    const vector<Window>& blockers;
+    const InteriorBlockers& interior;
     const vector<Window>& supports;
     double support_area;
     vector<optional<Heading>> headings;
@@ -189,6 +189,7 @@ class Reachable {
     vector<Window> indexed_targets;
     vector<size_t> by_left;
     vector<size_t> relation_at;
+    vector<Angles> neighbor_domains;
 
     static Bounds2 rotate(Bounds2 p,const Heading& h) {
         return {p.x*h.c-p.y*h.s,p.x*h.s+p.y*h.c};
@@ -222,8 +223,8 @@ class Reachable {
         h.room=Window{earliest_min*-1.,room-latest_max}.padded(margin);
         for (const auto& feature : catalog.moving)
             h.features.push_back(rotate(bounds({feature.lo,feature.hi}),h).window());
-        for (const Vec2 witness : witnesses)
-            h.witnesses.push_back(rotate(point(witness),h).window());
+        for (size_t i=0;i<min<size_t>(witnesses.size(),8);++i)
+            h.witnesses.push_back(Path{}.point(witnesses[i]).extent(angle).padded(margin));
         h.constraints.resize(loci.size());
         return entry.emplace(move(h));
     }
@@ -248,7 +249,7 @@ class Reachable {
         if (origins.empty()) return origins;
         for (const auto& witness : h.witnesses) {
             const auto actual=translated(origins,witness).padded(margin);
-            if (any_of(blockers.begin(),blockers.end(),[&](const auto& b){return b.contains(actual);}))
+            if (interior.contains(actual))
                 return {{1.,1.},{0.,0.}};
         }
         return origins;
@@ -370,10 +371,11 @@ class Reachable {
 public:
     Reachable(const Catalog& catalog,const vector<Vec2>& support_vertices,
               Vec2 room,const vector<Vec2>& witnesses,
-              const vector<Window>& blockers,const vector<Window>& supports,double support_area)
+              const InteriorBlockers& interior,const vector<Window>& supports,double support_area)
         : catalog(catalog),support_vertices(support_vertices),room(room),
-          witnesses(witnesses),blockers(blockers),supports(supports),
-          support_area(support_area),headings(node_count),anchors(catalog.relations.size()) {
+          witnesses(witnesses),interior(interior),supports(supports),
+          support_area(support_area),headings(node_count),anchors(catalog.relations.size()),
+          neighbor_domains(catalog.relations.size()) {
         for (size_t id=0;id<catalog.relations.size();++id) {
             const auto& r=catalog.relations[id];
             loci.push_back(r.kind==Kind::line_line ? MotionLocus{} : motion_locus(catalog,id));
@@ -430,9 +432,8 @@ public:
         return intersection(domain,sweep::merge(move(out),true));
     }
 
-    vector<pair<size_t,Angles>> neighbors(const vector<Region>& regions,size_t after) const {
+    vector<pair<size_t,Angles>> neighbors(const vector<Region>& regions,size_t after) {
         const size_t n=catalog.fixed.size(),end=catalog.relations.size();
-        vector<Angles> local(end);
         vector<size_t> seen;
         for (const auto& region : regions) {
             const auto& h=*headings[region.heading];
@@ -445,14 +446,18 @@ public:
                     const size_t id=relation_at[moving*n+fixed];
                     if (id<=after || id==end || swept.intersect(target).empty() ||
                         !reaches(id,region.origins,h)) continue;
-                    if (local[id].empty()) seen.push_back(id);
-                    local[id].push_back(h.angle);
+                    if (neighbor_domains[id].empty()) seen.push_back(id);
+                    neighbor_domains[id].push_back(h.angle);
                 }
             }
         }
         vector<pair<size_t,Angles>> out;
         sort(seen.begin(),seen.end());
-        for (const size_t id : seen) out.emplace_back(id,sweep::merge(move(local[id]),true));
+        out.reserve(seen.size());
+        for (const size_t id : seen) {
+            out.emplace_back(id,sweep::merge(move(neighbor_domains[id]),true));
+            neighbor_domains[id].clear();
+        }
         return out;
     }
 

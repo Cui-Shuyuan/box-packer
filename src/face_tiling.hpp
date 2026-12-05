@@ -523,6 +523,8 @@ struct Model {
     mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
     mutable atomic<uint64_t> contact_paths_started{0},contact_paths_survived{0},contact_path_roots{0};
     mutable atomic<uint64_t> mixed_paths_started{0},mixed_paths_survived{0};
+    mutable atomic<uint64_t> contact_pose_proposals{0},contact_pose_screened{0},
+        contact_pose_fits{0},contact_pose_fit_reuses{0},contact_path_collision_prunes{0};
     // Research fallback: if no normal two-side-contact pose exists, slide along
     // one side contact and use collision/support interval endpoints (which are
     // themselves critical-contact positions) as extra candidates.
@@ -910,7 +912,9 @@ struct Model {
         single_side_contact_fallback_min_depth=static_cast<size_t>(max(0.0,
             floor(p.cfg.extra.at("single_side_contact_fallback_min_depth").n(0))));
         critical_z_alignments=p.cfg.extra.at("critical_z_alignments").b(false);
-        const bool auto_polynomial_collision=geometric_packing && nominal_three_contacts &&
+        // Grouped contact paths usually visit each heading only once; a
+        // polynomial cache miss refits two shapes before testing collision.
+        const bool auto_polynomial_collision=!prepare_contact_groups && geometric_packing && nominal_three_contacts &&
             p.cfg.extra.at("batch_by_part").b(false);
         polynomial_collision=p.cfg.extra.at("polynomial_collision").b(auto_polynomial_collision);
         polynomial_tolerance=p.cfg.extra.at("polynomial_tolerance_mm").n(.005);
@@ -8138,6 +8142,11 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                     equivalent_flip_types.emplace_back(pb.parts[type].id);
             result["contact_groups"]=Json::Object{
                 {"physical_groups",model.contact_group_count.load(memory_order_relaxed)},
+                {"pose_proposals",model.contact_pose_proposals.load(memory_order_relaxed)},
+                {"poses_proved_blocked",model.contact_pose_screened.load(memory_order_relaxed)},
+                {"full_fit_checks",model.contact_pose_fits.load(memory_order_relaxed)},
+                {"exact_pose_fit_reuses",model.contact_pose_fit_reuses.load(memory_order_relaxed)},
+                {"paths_proved_blocked",model.contact_path_collision_prunes.load(memory_order_relaxed)},
                 {"fallback_poses",model.contact_group_fallbacks.load(memory_order_relaxed)},
                 {"two_contact_paths",model.contact_paths_started.load(memory_order_relaxed)},
                 {"surviving_two_contact_paths",model.contact_paths_survived.load(memory_order_relaxed)},

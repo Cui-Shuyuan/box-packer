@@ -148,6 +148,36 @@ static void test_flip_equivalence() {
     assert(!same_fitted_form(rounded,mirrored));
 }
 
+static void test_angular_collision_proof() {
+    using namespace contact_paths;
+    const vector<Vec2> witnesses{{0.,0.}};
+    const vector<Window> solid{{{2.,2.},{4.,4.}}};
+    const InteriorBlockers blockers(solid,{10.,10.});
+    const Path wholly_blocked{Wave{3.,.2,0.},Wave{3.,0.,.2}};
+    assert(blockers.possible_angles({{0.,pi2}},wholly_blocked,witnesses).empty());
+
+    const Path partial{Wave{3.,1.1,0.},Wave{3.,0.,0.}};
+    const auto remaining=blockers.possible_angles({{0.,PI}},partial,witnesses);
+    assert(!remaining.empty());
+    assert(contains_angle(remaining,0.) && contains_angle(remaining,PI));
+    assert(!contains_angle(remaining,PI*.5));
+    for (int i=0;i<=360;++i) {
+        const double angle=i*PI/360.;
+        if (!blockers.blocks_pose({},partial.at(angle),witnesses))
+            assert(contains_angle(remaining,angle));
+    }
+
+    // A window can prove a moving point is inside a solid but not inside
+    // the hole of a fitted polygon.
+    const Poly ring{{{1,1},{9,1},{9,9},{1,9}},
+                    {{{3,3},{3,7},{7,7},{7,3}}}};
+    auto cover=cavity_filter::local_rectangles(ring,false);
+    for (auto& window : cover) window=window.padded(-cavity_filter::margin);
+    const InteriorBlockers perforated(cover,{10.,10.});
+    assert(!perforated.blocks_pose({},Vec2{5.,5.},witnesses));
+    assert(perforated.blocks_pose({},Vec2{2.,5.},witnesses));
+}
+
 static void test_contact_paths() {
     using namespace contact_paths;
     auto angles=intersection(interval(-.4,.4),{{0.,.7},{pi2-.2,pi2}});
@@ -240,7 +270,8 @@ static void test_mixed_contact_envelopes() {
     const Poly square{{{0,0},{4,0},{4,4},{0,4}},{}};
     const vector<Vec2> witnesses{{2,2}};
     const vector<Window> occupied{{{-.1,-.1},{20.1,20.1}}},no_support;
-    Reachable blocked(catalog,square.outer,{20.,20.},witnesses,occupied,no_support,0.);
+    const InteriorBlockers interior(occupied,{20.,20.});
+    Reachable blocked(catalog,square.outer,{20.,20.},witnesses,interior,no_support,0.);
     assert(blocked.pair_regions(0,5,{{0.,2*PI}}).empty());
     assert(blocked.center_region(0).empty());
     CenterRegion left{},right{};
@@ -324,6 +355,7 @@ int main() {
     face_tiling::test_contact_groups();
     face_tiling::test_flip_equivalence();
     face_tiling::test_contact_paths();
+    face_tiling::test_angular_collision_proof();
     face_tiling::test_support_hull_preserves_extrema();
     face_tiling::test_mixed_contact_envelopes();
     face_tiling::test_guarded_slide_sweep();

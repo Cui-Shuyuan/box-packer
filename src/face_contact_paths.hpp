@@ -58,6 +58,85 @@ struct Path {
     }
 };
 
+
+// Every indexed window is an eroded rectangle wholly inside a fixed solid
+// at this height. A moving witness is strictly inside a moving solid.
+class InteriorBlockers {
+    static constexpr size_t side=8;
+    const vector<Window>& windows;
+    Vec2 scale;
+    array<vector<size_t>,side*side> cells;
+
+    array<size_t,2> cell(Vec2 point) const {
+        return {static_cast<size_t>(clamp(point.x*scale.x,0.,double(side-1))),
+                static_cast<size_t>(clamp(point.y*scale.y,0.,double(side-1)))};
+    }
+
+public:
+    InteriorBlockers(const vector<Window>& windows,Vec2 room)
+        : windows(windows),scale{side/room.x,side/room.y} {
+        for (size_t i=0;i<windows.size();++i) {
+            const auto lo=cell(windows[i].lo),hi=cell(windows[i].hi);
+            for (size_t y=lo[1];y<=hi[1];++y) for (size_t x=lo[0];x<=hi[0];++x)
+                cells[y*side+x].push_back(i);
+        }
+    }
+
+    const Window* containing(Vec2 point) const {
+        const auto [x,y]=cell(point);
+        for (const size_t i : cells[y*side+x])
+            if (windows[i].contains({point,point})) return &windows[i];
+        return nullptr;
+    }
+
+    bool contains(Window area) const {
+        const auto [x,y]=cell((area.lo+area.hi)*.5);
+        return any_of(cells[y*side+x].begin(),cells[y*side+x].end(),[&](size_t i) {
+            return windows[i].contains(area);
+        });
+    }
+
+    bool blocks_pose(Rotation turn,Vec2 origin,const vector<Vec2>& witnesses) const {
+        if (windows.empty()) return false;
+        return any_of(witnesses.begin(),witnesses.end(),[&](Vec2 p) {
+            return containing(origin+turn.apply(p))!=nullptr;
+        });
+    }
+
+    // Keep an outer enclosure of feasible headings. A midpoint collision
+    // only suggests where to subdivide. Only a whole-interval proof prunes.
+    Angles possible_angles(const Angles& domain,Path path,const vector<Vec2>& witnesses) const {
+        if (windows.empty() || witnesses.empty()) return domain;
+        Angles kept;
+        const auto visit=[&](auto&& self,Range range,int splits)->void {
+            const double mid=(range.first+range.second)*.5;
+            const Rotation turn{cos(mid),sin(mid)};
+            const Vec2 origin=path.at(mid);
+            bool collision=false;
+            for (const Vec2 witness : witnesses) {
+                const auto* blocker=containing(origin+turn.apply(witness));
+                if (!blocker) continue;
+                collision=true;
+                const auto motion=path.point(witness);
+                // Contact roots are accepted just outside a closed interval
+                // to absorb angle rounding. Certify that allowance as well.
+                const double guard=margin+1e-9*max(hypot(motion.x.c,motion.x.s),
+                                                   hypot(motion.y.c,motion.y.s));
+                if (blocker->contains(motion.extent(range).padded(guard))) return;
+            }
+            if (collision && splits>0 && range.second-range.first>1e-8) {
+                self(self,{range.first,mid},splits-1);
+                self(self,{mid,range.second},splits-1);
+                return;
+            }
+            if (!kept.empty() && kept.back().second==range.first) kept.back().second=range.second;
+            else kept.push_back(range);
+        };
+        for (const auto& range : domain) visit(visit,range,2);
+        return kept;
+    }
+};
+
 static Angles interval(double start,double finish) {
     const double span=finish-start;
     if (span>=pi2) return {{0.,pi2}};
