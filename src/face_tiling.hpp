@@ -9,6 +9,7 @@ static constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/
 #include "face_cavity_filter.hpp"
 #include "face_cavity_shape.hpp"
 #include "face_cavity_nofit.hpp"
+#include "face_contact_events.hpp"
 #include "face_profile.hpp"
 
 using TileKey=vector<int64_t>;
@@ -476,6 +477,9 @@ struct Model {
     // Physical packing still requires collision/bounds/side-contact candidates,
     // but this can relax the coplanar top-face support rule for research runs.
     bool require_horizontal_support=true;
+    bool use_contact_events=false;
+    mutable atomic<uint64_t> contact_event_pairs{0},contact_event_circle_pairs{0},
+        contact_event_triples{0},contact_event_candidates{0};
     // Research fallback: if no normal two-side-contact pose exists, slide along
     // one side contact and use collision/support interval endpoints (which are
     // themselves critical-contact positions) as extra candidates.
@@ -2539,6 +2543,8 @@ struct Model {
         return result;
     }
 
+    #include "face_contact_event_search.hpp"
+
     vector<Tile> placements(const Layout& prior,uint64_t& match_count,
                             chrono::steady_clock::time_point deadline=chrono::steady_clock::time_point::max(),
                             bool* interrupted=nullptr,const atomic<bool>* canceled=nullptr,
@@ -2546,6 +2552,9 @@ struct Model {
                             chrono::steady_clock::time_point slice_end=chrono::steady_clock::time_point::max(),
                             CavityMemo* cavity_memo=nullptr,WorkerProfile* profile=nullptr,
                             PlacementDiagnostics* diagnostics=nullptr) const {
+        if (use_contact_events && cursor && cursor->single_type)
+            return placements_from_contact_events(prior,match_count,deadline,interrupted,canceled,
+                                                  *cursor,slice_end,profile,diagnostics);
 #ifdef PACKER_BENCH_CAPTURE_POLYNOMIAL_BRANCH
         PACKER_BENCH_CAPTURE_POLYNOMIAL_BRANCH(prior);
 #endif
@@ -7719,6 +7728,18 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
     if (!opts.ignore_types.empty() || opts.reuse_adjusted_checkpoint)
         throw runtime_error("UNSUPPORTED: face-tiling requires the same complete input");
     Model model(pb,opts.local_rect_cover,opts.cavity_constraints);
+    if (opts.contact_events) {
+        if (!model.nominal_three_contacts || !model.batch_by_part)
+            throw runtime_error("INVALID: --contact-events requires nominal three-contact part batching");
+        for (size_t t=0;t<pb.parts.size();++t) {
+            if (pb.parts[t].versions.front().shape.kind==ShapeDef::Kind::Box) continue;
+            if (any_of(model.shapes[t].begin(),model.shapes[t].end(),[](const Form& form) {
+                    return !form.contour_features;
+                }))
+                throw runtime_error("INVALID: --contact-events needs fitted contour features for "+pb.parts[t].id);
+        }
+        model.use_contact_events=true;
+    }
     if (opts.hardest_first) {
         if (opts.hardest_first_context_switch)
             return hardest_first_context_switch_search(model,pb,opts);
@@ -7962,14 +7983,15 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         preview<<"}\n";
     }
     string status=first_only && !model.improve_after_solution && !solutions.a().empty() ? "solution_limit_reached" :
-        (complete ? (model.min_contact_faces==2 || model.fitted_contact_bands || model.fixed_support_fallback || model.geometric_packing ?
+        (complete && model.use_contact_events ? "contact_events_exhausted" :
+        complete ? (model.min_contact_faces==2 || model.fitted_contact_bands || model.fixed_support_fallback || model.geometric_packing ?
             "representatives_exhausted" : (solutions.a().empty() ? "exhausted_no_solution" : "exhausted"))
             : "time_limit_reached");
     const size_t found=solutions.a().size();
     Json result=Json::Object{{"schema","face-tiling/v1"},{"status",status},
         {"complete_under_contact_model",complete && model.min_contact_faces==3 && !model.max_anchor_faces
             && !model.fitted_contact_bands && !model.fixed_support_fallback && !model.geometric_packing},
-        {"representative_search_exhausted",complete},{"min_contact_faces",model.min_contact_faces},
+        {"representative_search_exhausted",complete && !model.use_contact_events},{"min_contact_faces",model.min_contact_faces},
         {"fitted_contact_bands",model.fitted_contact_bands},
         {"fitted_contact_fallback_only",model.fitted_contact_fallback_only},
         {"fixed_support_fallback",model.fixed_support_fallback},
@@ -8024,6 +8046,12 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         {"solution_heights_mm",move(layout_heights)},{"solutions",move(solutions)}};
     if (first_only) {
         result["unique_states"]=discovered.size();
+        if (model.use_contact_events)
+            result["contact_events"]=Json::Object{
+                {"fixed_angle_pairs",model.contact_event_pairs.load(memory_order_relaxed)},
+                {"circle_center_pairs",model.contact_event_circle_pairs.load(memory_order_relaxed)},
+                {"angular_triples",model.contact_event_triples.load(memory_order_relaxed)},
+                {"accepted_poses",model.contact_event_candidates.load(memory_order_relaxed)}};
         result["peak_active_workers"]=dfs.peak_active;
         if (opts.debug_profile) {
             result["debug_profile"]=debug_report(dfs,runtime-prior_seconds);

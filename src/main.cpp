@@ -4158,6 +4158,7 @@ struct CliOptions {
     optional<double> contour_arc_candidate_min_length;
     optional<double> contour_arc_candidate_min_radius;
     bool use_contour_features=false;
+    bool contact_events=false;
     bool no_contour_circle_contacts=false;
     bool retry_on_exhaustion=false;
     bool retry_restart_from_root=false;
@@ -4247,6 +4248,7 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--collision-eps")o.collision_eps=parse_double_arg(need(i,a),a);
         else if(a=="--point-distinct-eps")o.point_distinct_eps=parse_double_arg(need(i,a),a);
         else if(a=="--use-contour-features")o.use_contour_features=true;
+        else if(a=="--contact-events")o.contact_events=true;
         else if(a=="--contour-anchor-min-length")o.contour_anchor_min_length=parse_double_arg(need(i,a),a);
         else if(a=="--contour-arc-min-length")o.contour_arc_candidate_min_length=parse_double_arg(need(i,a),a);
         else if(a=="--contour-arc-min-radius")o.contour_arc_candidate_min_radius=parse_double_arg(need(i,a),a);
@@ -4373,6 +4375,7 @@ static void print_help(){
         <<"  --checkpoint FILE            checkpoint path (default OUTPUT/checkpoint.bin for face-tiling, otherwise checkpoint.json)\n"
         <<"  --checkpoint-every-sec N     face-tiling autosave interval (default 300, 0 disables timed saves)\n"
         <<"  --debug-profile             log exclusive phase timings for face-tiling depth-first search\n"
+        <<"  --contact-events            derive poses from numbered contact equations (--face-tiling --no-checkpoint)\n"
         <<"  --local-rect-cover          use precomputed inner rectangles for nominal three-face screening\n"
         <<"  --cavity-constraints        query forbidden translation regions without splitting free space\n"
         <<"  --largest-remaining-cavity-prune  per-cavity volume upper-bound prune for the largest remaining part\n"
@@ -4525,6 +4528,10 @@ int main(int argc,char**argv){
         fs::create_directories(outdir);
         Json raw=parse_json_file(opts.input);
         if(opts.three_face&&opts.face_tiling) throw runtime_error("INVALID: choose one face-search mode");
+        if(opts.contact_events && (!opts.face_tiling || !opts.no_checkpoint || !opts.resume.empty() ||
+           opts.convert_checkpoint || opts.hardest_first || !opts.probe_seed.empty() ||
+           !opts.backtrack_seed.empty() || !opts.verify_layout.empty()))
+            throw runtime_error("INVALID: --contact-events requires an empty --face-tiling --no-checkpoint run");
         if(!opts.verify_layout.empty() && (!opts.face_tiling || !opts.resume.empty() || opts.convert_checkpoint))
             throw runtime_error("INVALID: --verify-layout requires --face-tiling and no checkpoint input");
         if(!opts.probe_seed.empty() &&
