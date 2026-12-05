@@ -90,6 +90,7 @@ struct Surface : SideFace {
     size_t owner=std::numeric_limits<size_t>::max();
 };
 using Layout = vector<Tile>;
+#include "face_contact_groups.hpp"
 struct CavityStats {
     uint64_t yaws=0, rejected_yaws=0, rejected_pairs=0, rejected_origins=0, prefix_hits=0;
     uint64_t equivalent_empty_yaws=0, visited_pairs=0, rejected_horizontal_yaws=0;
@@ -189,6 +190,7 @@ struct PlacementCursor {
     array<size_t,6> after{};
     bool started=false, positioned=false, finished=false, at_type_start=false, single_type=false;
     shared_ptr<PlacementWorkspace> workspace;
+    shared_ptr<contact_groups::Workspace> contact_group_workspace;
     // Whole-circle analytic equations can be revisited when a producer batch
     // yields.  Key includes z and form so a centre valid at one layer is not
     // incorrectly suppressed at another.
@@ -478,8 +480,10 @@ struct Model {
     // but this can relax the coplanar top-face support rule for research runs.
     bool require_horizontal_support=true;
     bool use_contact_events=false;
+    bool use_contact_groups=false;
     mutable atomic<uint64_t> contact_event_pairs{0},contact_event_circle_pairs{0},
         contact_event_triples{0},contact_event_candidates{0};
+    mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
     // Research fallback: if no normal two-side-contact pose exists, slide along
     // one side contact and use collision/support interval endpoints (which are
     // themselves critical-contact positions) as extra candidates.
@@ -7739,6 +7743,7 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                 throw runtime_error("INVALID: --contact-events needs fitted contour features for "+pb.parts[t].id);
         }
         model.use_contact_events=true;
+        model.use_contact_groups=opts.contact_groups;
     }
     if (opts.hardest_first) {
         if (opts.hardest_first_context_switch)
@@ -7862,7 +7867,10 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         double near_gap=near ? 0 : tile.third_gap.value_or(0);
         const auto type_rank=model.geometric_packing && !model.batch_by_part
             ? -static_cast<int64_t>(model.part_priority[tile.type]) : 0;
-        return tuple{type_rank,near,-near_gap,tile.preferred_side_contacts,sides,sum,-tile.z,
+        const auto group_contacts=model.use_contact_groups ? tile.preferred_side_contacts : 0;
+        const auto group_gap=model.use_contact_groups
+            ? tile.third_gap.value_or(numeric_limits<double>::infinity()) : 0.;
+        return tuple{group_contacts,-group_gap,type_rank,near,-near_gap,tile.preferred_side_contacts,sides,sum,-tile.z,
                      poly_area_abs(tile.poly()),tile.side_overlap_score};
     };
     if (first_only && (next.empty() || model.improve_after_solution) && !pending.empty()) {
@@ -7983,6 +7991,7 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         preview<<"}\n";
     }
     string status=first_only && !model.improve_after_solution && !solutions.a().empty() ? "solution_limit_reached" :
+        complete && model.use_contact_groups ? "contact_groups_exhausted" :
         (complete && model.use_contact_events ? "contact_events_exhausted" :
         complete ? (model.min_contact_faces==2 || model.fitted_contact_bands || model.fixed_support_fallback || model.geometric_packing ?
             "representatives_exhausted" : (solutions.a().empty() ? "exhausted_no_solution" : "exhausted"))
@@ -8006,7 +8015,8 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         {"phase_order",model.batch_by_part ? "rotating_types" :
             model.lazy_batch || model.geometric_packing ? "part_priority" : "staged"},
         {"prefer_nearest_third_face",model.min_contact_faces==2},
-        {"scope",model.nominal_three_contacts ? "One nominal pose per horizontal anchor and pair of nonparallel side anchors. Contact tolerances validate, and do not generate poses."
+        {"scope",model.use_contact_groups ? "One representative per physical contact group with bottom support. A locked slide can provide the nearest fallback when the supporting face has no two-side placement."
+                : model.nominal_three_contacts ? "One nominal pose per horizontal anchor and pair of nonparallel side anchors. Contact tolerances validate, and do not generate poses."
             : model.geometric_packing ? "Nonoverlapping input solids at representative geometry-derived poses. Contacts rank candidates."
             : model.min_contact_faces==2
             ? "Three faces determine a pose. With two, solve the continuous collision and support intervals and minimize distance to a real third face."
@@ -8052,6 +8062,10 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                 {"circle_center_pairs",model.contact_event_circle_pairs.load(memory_order_relaxed)},
                 {"angular_triples",model.contact_event_triples.load(memory_order_relaxed)},
                 {"accepted_poses",model.contact_event_candidates.load(memory_order_relaxed)}};
+        if (model.use_contact_groups)
+            result["contact_groups"]=Json::Object{
+                {"physical_groups",model.contact_group_count.load(memory_order_relaxed)},
+                {"fallback_poses",model.contact_group_fallbacks.load(memory_order_relaxed)}};
         result["peak_active_workers"]=dfs.peak_active;
         if (opts.debug_profile) {
             result["debug_profile"]=debug_report(dfs,runtime-prior_seconds);

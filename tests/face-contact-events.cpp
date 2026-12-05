@@ -47,8 +47,81 @@ static void test_contact_events() {
         });
     assert(reached);
 }
+
+static void test_contact_groups() {
+    using namespace contact_events;
+    const vector<ContactPrimitive> moving{
+        ArcContact{{0,0},1000.,PI-.2,PI+.2,.4,true,1},
+        ArcContact{{0,0},1000.,-.2,.2,.4,true,-1},
+        LineContact{{0,-1},{0,1},{-1,0},0.,0.}};
+    const vector<ContactPrimitive> fixed{
+        LineContact{{0,-10},{0,10},{1,0},0.,0.},
+        LineContact{{0,12},{0,18},{1,0},0.,0.}};
+    assert((contact_groups::feature_ids(moving)==vector<size_t>{0,0,2}));
+    const Catalog catalog(moving,fixed);
+    const auto convex=catalog.relations[0];
+    const auto concave=catalog.relations[2];
+    const auto gap=[&](const Relation& r,Vec2 origin) {
+        return contact_groups::gap(r,catalog.moving[r.moving],catalog.fixed[r.fixed],{},origin);
+    };
+    assert(gap(convex,{1005,0})==5.);
+    assert(gap(convex,{1010,0})==10.);
+    assert(gap(concave,{-995,0})==5.);
+    assert(gap(concave,{-990,0})==10.);
+    assert(!gap(convex,{1005,11}));
+    assert(gap(catalog.relations[1],{1005,13})==5.);
+
+    // Keep the nearest feasible concave position: the exact root is outside
+    // the allowed slide, so the open gap is minimal at its legal end.
+    const Vec2 origin{-1000,0},direction{1,0};
+    vector<double> events{3.,11.};
+    contact_groups::slide_events(concave,catalog.moving[1],catalog.fixed[0],
+                                 {},origin,direction,events);
+    assert(find(events.begin(),events.end(),0.)!=events.end());
+    double nearest=numeric_limits<double>::infinity();
+    for (const double t : events)
+        if (t>=3. && t<=11.) nearest=min(nearest,*gap(concave,origin+direction*t));
+    assert(nearest==3.);
+}
+
+static void test_single_contact_placement() {
+    auto pb=parse_problem(JsonParser(R"({
+        "box":{"inner_size_mm":[30,30,10],"max_lid_mm":0},
+        "search":{"allow_layers":true,"geometric_packing":true,"min_contact_faces":3,
+                  "nominal_three_contacts":true,"batch_by_part":true,"first_solution_only":true},
+        "parts":[
+            {"id":"stand","phase":"fixed_box","quantity":1,
+             "geometry":{"type":"box","size_mm":[9,5,5]}},
+            {"id":"probe","phase":"fixed_box","quantity":1,
+             "geometry":{"type":"box","size_mm":[5,5,5]}}
+        ]
+    })").parse(),"<contact-groups>",false);
+    Model model(pb,false,false);
+    model.use_contact_events=model.use_contact_groups=true;
+    const Tile stand(0,Poly{{{3,12},{12,12},{12,17},{3,17}},{}},0.,5.);
+    PlacementCursor cursor;
+    cursor.single_type=true;
+    cursor.after[0]=model.part_priority[1];
+    uint64_t equations=0;
+    const auto deadline=chrono::steady_clock::now()+chrono::seconds(2);
+    const auto candidates=model.placements_from_contact_events({stand},equations,deadline,
+        nullptr,nullptr,cursor,deadline,nullptr,nullptr);
+    assert(cursor.finished);
+    const auto upper=count_if(candidates.begin(),candidates.end(),[](const Tile& tile) {
+        return abs(tile.z-5.)<1e-9;
+    });
+    assert(upper==1);
+    const auto& closest=*find_if(candidates.begin(),candidates.end(),[](const Tile& tile) {
+        return abs(tile.z-5.)<1e-9;
+    });
+    assert(closest.preferred_side_contacts==1);
+    assert(abs(closest.lo.x)<1e-6 && abs(closest.lo.y-8.25)<1e-6);
+    assert(closest.third_gap && abs(*closest.third_gap-8.25)<1e-6);
+}
 }
 
 int main() {
     face_tiling::test_contact_events();
+    face_tiling::test_contact_groups();
+    face_tiling::test_single_contact_placement();
 }

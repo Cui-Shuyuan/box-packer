@@ -4159,6 +4159,7 @@ struct CliOptions {
     optional<double> contour_arc_candidate_min_radius;
     bool use_contour_features=false;
     bool contact_events=false;
+    bool contact_groups=false;
     bool no_contour_circle_contacts=false;
     bool retry_on_exhaustion=false;
     bool retry_restart_from_root=false;
@@ -4249,6 +4250,7 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--point-distinct-eps")o.point_distinct_eps=parse_double_arg(need(i,a),a);
         else if(a=="--use-contour-features")o.use_contour_features=true;
         else if(a=="--contact-events")o.contact_events=true;
+        else if(a=="--contact-groups")o.contact_events=o.contact_groups=true;
         else if(a=="--contour-anchor-min-length")o.contour_anchor_min_length=parse_double_arg(need(i,a),a);
         else if(a=="--contour-arc-min-length")o.contour_arc_candidate_min_length=parse_double_arg(need(i,a),a);
         else if(a=="--contour-arc-min-radius")o.contour_arc_candidate_min_radius=parse_double_arg(need(i,a),a);
@@ -4376,6 +4378,7 @@ static void print_help(){
         <<"  --checkpoint-every-sec N     face-tiling autosave interval (default 300, 0 disables timed saves)\n"
         <<"  --debug-profile             log exclusive phase timings for face-tiling depth-first search\n"
         <<"  --contact-events            derive poses from numbered contact equations (--face-tiling --no-checkpoint)\n"
+        <<"  --contact-groups            solve one pose per fitted contact group with bottom support\n"
         <<"  --local-rect-cover          use precomputed inner rectangles for nominal three-face screening\n"
         <<"  --cavity-constraints        query forbidden translation regions without splitting free space\n"
         <<"  --largest-remaining-cavity-prune  per-cavity volume upper-bound prune for the largest remaining part\n"
