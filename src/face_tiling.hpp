@@ -92,6 +92,7 @@ struct Surface : SideFace {
 };
 using Layout = vector<Tile>;
 #include "face_contact_groups.hpp"
+#include "face_contact_paths.hpp"
 struct CavityStats {
     uint64_t yaws=0, rejected_yaws=0, rejected_pairs=0, rejected_origins=0, prefix_hits=0;
     uint64_t equivalent_empty_yaws=0, visited_pairs=0, rejected_horizontal_yaws=0;
@@ -485,6 +486,7 @@ struct Model {
     mutable atomic<uint64_t> contact_event_pairs{0},contact_event_circle_pairs{0},
         contact_event_triples{0},contact_event_candidates{0};
     mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
+    mutable atomic<uint64_t> contact_paths_started{0},contact_paths_survived{0},contact_path_roots{0};
     // Research fallback: if no normal two-side-contact pose exists, slide along
     // one side contact and use collision/support interval endpoints (which are
     // themselves critical-contact positions) as extra candidates.
@@ -8019,7 +8021,7 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         {"phase_order",model.batch_by_part ? "rotating_types" :
             model.lazy_batch || model.geometric_packing ? "part_priority" : "staged"},
         {"prefer_nearest_third_face",model.min_contact_faces==2},
-        {"scope",model.use_contact_groups ? "One representative per physical contact group with bottom support. A locked slide can provide the nearest fallback when the supporting face has no two-side placement."
+        {"scope",model.use_contact_groups ? "One representative per physical contact group with bottom support. Clip fixed-heading slides and analytic two-contact paths before testing further contacts."
                 : model.nominal_three_contacts ? "One nominal pose per horizontal anchor and pair of nonparallel side anchors. Contact tolerances validate, and do not generate poses."
             : model.geometric_packing ? "Nonoverlapping input solids at representative geometry-derived poses. Contacts rank candidates."
             : model.min_contact_faces==2
@@ -8075,6 +8077,9 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
             result["contact_groups"]=Json::Object{
                 {"physical_groups",model.contact_group_count.load(memory_order_relaxed)},
                 {"fallback_poses",model.contact_group_fallbacks.load(memory_order_relaxed)},
+                {"two_contact_paths",model.contact_paths_started.load(memory_order_relaxed)},
+                {"surviving_two_contact_paths",model.contact_paths_survived.load(memory_order_relaxed)},
+                {"path_scalar_roots",model.contact_path_roots.load(memory_order_relaxed)},
                 {"equivalent_flip_types",move(equivalent_flip_types)}};
         }
         result["peak_active_workers"]=dfs.peak_active;

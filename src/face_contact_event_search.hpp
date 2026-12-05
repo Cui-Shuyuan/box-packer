@@ -29,6 +29,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
     // this ordered list, including the individual container walls.
     vector<WorldTypedContact> fixed_features;
     vector<size_t> fixed_feature_ids;
+    vector<vector<contact_paths::Window>> occupied;
     for (const auto& wall : walls) {
         fixed_feature_ids.push_back(fixed_features.size());
         fixed_features.push_back({LineContact{wall.a,wall.b,wall.normal,
@@ -48,6 +49,12 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             fixed_features.push_back({move(contact),tile.z,tile.top(),fixed_features.size(),lo,hi,index});
         }
     }
+    if (groups) for (const auto& placed : prior) {
+        auto rectangles=cavity_filter::local_rectangles(placed.poly(),false);
+        for (auto& box : rectangles) box=box.padded(-cavity_filter::margin);
+        erase_if(rectangles,[](const auto& box){return box.empty();});
+        occupied.push_back(move(rectangles));
+    }
 
     for (size_t fi=resume ? (*resume)[1] : 0;fi<shapes[type].size();++fi) {
         const auto& form=shapes[type][fi];
@@ -60,6 +67,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             moving.emplace_back(LineContact{side.a,side.b,side.normal,side.offset,0.});
 
         const auto moving_ids=groups ? contact_groups::feature_ids(moving) : vector<size_t>{};
+        vector<Vec2> witnesses;
+        if (groups) for (const auto& box : cavity_filter::local_rectangles(form.poly,false)) {
+            if (witnesses.size()==3) break;
+            if (!box.padded(-cavity_filter::margin).empty()) witnesses.push_back((box.lo+box.hi)*.5);
+        }
         vector<double> levels{0.};
         for (const auto& tile : prior) {
             if (layered) levels.push_back(tile.top());
@@ -70,6 +82,15 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         for (size_t zi=resume && (*resume)[1]==fi ? (*resume)[2] : 0;zi<levels.size();++zi) {
             const double z=levels[zi];
             if ((at_floor_only[type] && z!=0.) || !height_ok(z+form.height)) continue;
+            vector<contact_paths::Window> support_bounds;
+            const double minimum_support=groups ? support_ratio*poly_area_abs(form.poly) : 0.;
+            if (groups && z!=0.) {
+                for (const auto& lower : prior)
+                    if (abs(z-lower.top())<=geometric_epsilon &&
+                        poly_area_abs(lower.poly())+geometric_epsilon>=minimum_support)
+                        support_bounds.push_back({lower.lo,lower.hi});
+                if (support_bounds.empty()) continue;
+            }
             auto start=resume && (*resume)[1]==fi && (*resume)[2]==zi
                 ? array{(*resume)[3],(*resume)[4],(*resume)[5]} : array<size_t,3>{};
             cursor.positioned=true;
@@ -90,6 +111,10 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             const contact_events::Catalog catalog(moving,fixed);
             const auto& relations=catalog.relations;
             const size_t n=relations.size();
+            vector<contact_paths::Window> blockers;
+            if (groups) for (size_t i=0;i<prior.size();++i)
+                if (min(z+form.height,prior[i].top())-max(z,prior[i].z)>geometric_epsilon)
+                    blockers.insert(blockers.end(),occupied[i].begin(),occupied[i].end());
             const auto number=[&](const contact_events::Relation& r) -> contact_groups::Number {
                 return {moving_ids[r.moving],fixed_ids[r.fixed],
                         catalog.moving[r.moving].side,catalog.fixed[r.fixed].side};
@@ -101,6 +126,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             size_t active_count=0;
             optional<size_t> expected_support;
             bool sliding=false;
+            bool feasible_pose=false;
             const auto visit_support=[&](const Tile& tile,auto visit) {
                 if (z==0.) {
                     visit(0,poly_area_abs(tile.poly()));
@@ -179,6 +205,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     if (isfinite(largest)) tile.third_gap=largest;
                     tile.preferred_side_contacts=touching;
                     visit_support(tile,[&](size_t support,double area) {
+                        feasible_pose=true;
                         const contact_groups::Support surface{fi,support};
                         const contact_groups::GroupKey key{fi,support,signature};
                         const contact_groups::Score score{-touching,largest,total,-area};
@@ -210,6 +237,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                 struct AngleScreen {
                     vector<bool> possible;
                     vector<bool> locking;
+                    Vec2 origin_lo,origin_hi;
                 };
                 map<pair<double,double>,AngleScreen> screens;
                 const auto screen_at=[&](contact_events::Rotation turn) -> const AngleScreen& {
@@ -230,6 +258,8 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     }
                     lo=lo*-1.;
                     hi=Vec2{width,depth}-hi;
+                    screen.origin_lo=lo;
+                    screen.origin_hi=hi;
                     if (lo.x>hi.x+geometric_epsilon || lo.y>hi.y+geometric_epsilon) return screen;
                     for (size_t k=0;k<n;++k) {
                         const auto& r=relations[k];
@@ -254,6 +284,80 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     }
                     return screen;
                 };
+                const auto localize_slide=[&](const auto& lock,const AngleScreen& screen,
+                                              const ContactLocus& primary) {
+                    using contact_paths::margin;
+                    const double inf=numeric_limits<double>::infinity();
+                    Slide slide{primary.normal*primary.offset,perp_left(primary.normal),{-inf,inf}};
+                    if (!clip(slide.range,slide.offset.x,slide.direction.x,
+                              screen.origin_lo.x-margin,screen.origin_hi.x+margin) ||
+                        !clip(slide.range,slide.offset.y,slide.direction.y,
+                              screen.origin_lo.y-margin,screen.origin_hi.y+margin) ||
+                        slide.range.first>slide.range.second) return pair{slide,vector<Interval>{}};
+                    const auto& r=relations[lock.relation];
+                    vector<double> cuts{slide.range.first,slide.range.second};
+                    contact_groups::slide_events(r,catalog.moving[r.moving],catalog.fixed[r.fixed],
+                                                 lock.turn,slide.offset,slide.direction,cuts);
+                    erase_if(cuts,[&](double t){return t<slide.range.first || t>slide.range.second;});
+                    sort(cuts.begin(),cuts.end());
+                    cuts.erase(unique(cuts.begin(),cuts.end()),cuts.end());
+                    vector<Interval> on_face;
+                    const auto touching=[&](double t) {
+                        const auto distance=gap(r,lock.turn,slide.offset+slide.direction*t);
+                        return distance && abs(*distance)<=contact_groups::contact_epsilon;
+                    };
+                    for (size_t k=0;k<cuts.size();++k) {
+                        const double t=cuts[k];
+                        if (touching(t)) on_face.emplace_back(t,t);
+                        if (k+1<cuts.size() && touching((t+cuts[k+1])*.5))
+                            on_face.emplace_back(t,cuts[k+1]);
+                    }
+                    if (on_face.empty()) return pair{slide,move(on_face)};
+                    on_face=sweep::merge(move(on_face),true);
+                    if (!support_bounds.empty()) {
+                        vector<Interval> possible;
+                        const Vec2 shape_lo=screen.origin_lo*-1.,shape_hi=Vec2{width,depth}-screen.origin_hi;
+                        const Vec2 extent=shape_hi-shape_lo;
+                        for (const auto& base : support_bounds) {
+                            const Vec2 max_cover{min(extent.x,base.hi.x-base.lo.x),
+                                                 min(extent.y,base.hi.y-base.lo.y)};
+                            if (max_cover.x*max_cover.y+margin<minimum_support ||
+                                max_cover.x<=0. || max_cover.y<=0.) continue;
+                            const Vec2 required{minimum_support/max_cover.y,minimum_support/max_cover.x};
+                            for (auto range : on_face)
+                                if (clip(range,slide.offset.x,slide.direction.x,
+                                         base.lo.x-shape_hi.x+required.x-margin,
+                                         base.hi.x-shape_lo.x-required.x+margin) &&
+                                    clip(range,slide.offset.y,slide.direction.y,
+                                         base.lo.y-shape_hi.y+required.y-margin,
+                                         base.hi.y-shape_lo.y-required.y+margin) && range.first<=range.second)
+                                    possible.push_back(range);
+                        }
+                        on_face=sweep::merge(move(possible),true);
+                    }
+                    if (on_face.empty()) return pair{slide,move(on_face)};
+                    vector<Interval> blocked;
+                    for (const auto witness : witnesses) {
+                        const Vec2 point=slide.offset+lock.turn.apply(witness);
+                        for (const auto& wall : blockers) {
+                            Interval range=slide.range;
+                            if (clip(range,point.x,slide.direction.x,wall.lo.x,wall.hi.x) &&
+                                clip(range,point.y,slide.direction.y,wall.lo.y,wall.hi.y) &&
+                                range.first<range.second) blocked.push_back(range);
+                        }
+                    }
+                    blocked=sweep::merge(move(blocked),false);
+                    vector<Interval> free;
+                    for (auto [lo,hi] : on_face) {
+                        for (const auto& [a,b] : blocked) {
+                            if (b<=lo || a>=hi) continue;
+                            if (a>=lo) free.emplace_back(lo,a);
+                            lo=max(lo,b);
+                        }
+                        if (lo<=hi) free.emplace_back(lo,hi);
+                    }
+                    return pair{slide,move(free)};
+                };
                 const size_t lock_count=circle ? n : catalog.locks.size();
                 for (size_t i=start[1];i<lock_count;++i) {
                     const auto lock=circle ? contact_events::Catalog::Lock{i,{}} : catalog.locks[i];
@@ -262,6 +366,16 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     worked=true;
                     const auto& screen=screen_at(lock.turn);
                     if (!screen.possible[lock.relation]) continue;
+                    optional<pair<Slide,vector<Interval>>> localized;
+                    ContactLocus primary;
+                    if (groups) {
+                        const auto& r=relations[lock.relation];
+                        primary=contact_events::locus(r,catalog.moving[r.moving],catalog.fixed[r.fixed],lock.turn);
+                        if (primary.kind==ContactLocus::Kind::Line) {
+                            localized=localize_slide(lock,screen,primary);
+                            if (localized->second.empty()) continue;
+                        }
+                    }
                     const size_t first=i==start[1] ? start[2] : (circle ? i+1 : 0);
                     for (size_t j=first;j<n;++j) {
                         cursor.after={slot,fi,zi,0,i,j};
@@ -269,11 +383,45 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         worked=true;
                         if (!screen.possible[j] || (j<lock.relation && screen.locking[j]) ||
                             !catalog.compatible(lock.relation,j)) continue;
-                        ++equations;
-                        contact_event_pairs.fetch_add(1,memory_order_relaxed);
                         active={&relations[lock.relation],&relations[j],nullptr};
                         active_count=2;
-                        catalog.at_rotation(active,active_count,lock.turn,accept);
+                        if (!localized) {
+                            ++equations;
+                            contact_event_pairs.fetch_add(1,memory_order_relaxed);
+                            catalog.at_rotation(active,active_count,lock.turn,accept);
+                            continue;
+                        }
+                        const auto& second=relations[j];
+                        const auto q=contact_events::locus(second,catalog.moving[second.moving],
+                                                            catalog.fixed[second.fixed],lock.turn);
+                        const auto& [slide,free]=*localized;
+                        const auto point_on_slide=[&](const Interval& range) {
+                            if (q.kind==ContactLocus::Kind::Line) {
+                                const double base=dot2(q.normal,slide.offset)-q.offset;
+                                const double rate=dot2(q.normal,slide.direction);
+                                const auto [lo,hi]=minmax({base+rate*range.first,base+rate*range.second});
+                                return lo<=contact_paths::margin && hi>=-contact_paths::margin;
+                            }
+                            const Vec2 delta=q.center-slide.offset;
+                            const double closest=clamp(dot2(delta,slide.direction),range.first,range.second);
+                            const double low=len2(delta-slide.direction*closest);
+                            const double high=max(len2(delta-slide.direction*range.first),
+                                                  len2(delta-slide.direction*range.second));
+                            return low<=q.radius+contact_paths::margin && high>=q.radius-contact_paths::margin;
+                        };
+                        if (none_of(free.begin(),free.end(),point_on_slide)) continue;
+                        ++equations;
+                        contact_event_pairs.fetch_add(1,memory_order_relaxed);
+                        for (const auto origin : solve_contact_loci(primary,q)) {
+                            const double t=dot2(origin-slide.offset,slide.direction);
+                            if (none_of(free.begin(),free.end(),[&](const Interval& range) {
+                                return t>=range.first-contact_paths::margin && t<=range.second+contact_paths::margin;
+                            })) continue;
+                            if (all_of(active.begin(),active.begin()+2,[&](const auto* r) {
+                                return contact_events::valid_contact(*r,catalog.moving[r->moving],
+                                           catalog.fixed[r->fixed],lock.turn,origin);
+                            })) accept(lock.turn,origin);
+                        }
                     }
                 }
             }
@@ -300,7 +448,145 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
 
             // On curves without an angle lock, choose a third physical
             // contact. Solve its isolated angular roots exactly once.
-            if (!circle && m>=3 && start[0]<=2) {
+            if (groups && !circle && m>=2 && start[0]<=2) {
+                using namespace contact_paths;
+                const Vec2 room{width,depth};
+                const auto moving_feature=[&](size_t id) -> const Feature& {
+                    return catalog.moving[relations[id].moving];
+                };
+                const auto fixed_feature=[&](size_t id) -> const Feature& {
+                    return catalog.fixed[relations[id].fixed];
+                };
+                vector<Angles> domains;
+                for (const size_t id : curved)
+                    domains.push_back(first_contact(relations[id],moving_feature(id),fixed_feature(id),
+                                                    form.poly,room));
+                const auto direct_pair=[&](size_t i,size_t j){return fixes_translation(catalog,curved[i],curved[j]);};
+                const auto solve_local_triple=[&](const Angles& domain) {
+                    ++equations;
+                    contact_event_triples.fetch_add(1,memory_order_relaxed);
+                    for (const auto turn : contact_events::triple_rotations(active,catalog.moving,catalog.fixed))
+                        if (contains_angle(domain,atan2(turn.s,turn.c)))
+                            catalog.at_rotation(active,3,turn,accept);
+                };
+                const size_t pair_start=start[0]==2 ? start[1] : 0;
+                for (size_t i=pair_start/m;i+1<m;++i) {
+                    const size_t j0=i==pair_start/m ? max(i+1,pair_start%m) : i+1;
+                    for (size_t j=j0;j<m;++j) {
+                        cursor.after={slot,fi,zi,2,i*m+j,0};
+                        if (stop()) return candidates;
+                        worked=true;
+                        const size_t a=curved[i],b=curved[j];
+                        if (!catalog.compatible(a,b)) continue;
+                        auto domain=intersection(domains[i],domains[j]);
+                        intersect_loci(domain,catalog,a,b);
+                        if (domain.empty()) continue;
+                        if (!direct_pair(i,j)) {
+                            // Circle loci and parallel anchors keep the general
+                            // root solver. Each additional constraint must share
+                            // an allowable angle with the first two.
+                            const bool shared=catalog.shares_moving_center(a,b);
+                            for (size_t k=j+1;k<m;++k) {
+                                const size_t c=curved[k];
+                                if (direct_pair(i,k) || direct_pair(j,k) ||
+                                    (shared && catalog.shares_moving_center(a,c)) ||
+                                    !catalog.compatible(a,c) || !catalog.compatible(b,c)) continue;
+                                // Three parallel line loci cannot determine
+                                // a translation at any heading.
+                                if (relations[a].kind==Kind::arc_line &&
+                                    relations[b].kind==Kind::arc_line &&
+                                    relations[c].kind==Kind::arc_line &&
+                                    !fixes_translation(catalog,a,b,1e-9) &&
+                                    !fixes_translation(catalog,a,c,1e-9) &&
+                                    !fixes_translation(catalog,b,c,1e-9)) continue;
+                                auto common=intersection(domain,domains[k]);
+                                intersect_loci(common,catalog,a,c);
+                                intersect_loci(common,catalog,b,c);
+                                if (common.empty()) continue;
+                                active={&relations[a],&relations[b],&relations[c]};
+                                active_count=3;
+                                solve_local_triple(common);
+                            }
+                            continue;
+                        }
+                        contact_paths_started.fetch_add(1,memory_order_relaxed);
+                        const Path path=between(catalog,a,b);
+                        finite_span(domain,path,moving_feature(a),fixed_feature(a));
+                        finite_span(domain,path,moving_feature(b),fixed_feature(b));
+                        clip_path(domain,path,form.poly,room,witnesses,blockers,support_bounds,minimum_support);
+                        if (domain.empty()) continue;
+                        contact_paths_survived.fetch_add(1,memory_order_relaxed);
+                        feasible_pose=false;
+                        const auto emit_on_path=[&](double angle) {
+                            const contact_events::Rotation turn{cos(angle),sin(angle)};
+                            const auto origin=path.at(angle);
+                            for (size_t q=0;q<active_count;++q) {
+                                const auto& r=*active[q];
+                                if (!contact_events::valid_contact(r,catalog.moving[r.moving],
+                                                                 catalog.fixed[r.fixed],turn,origin)) return;
+                            }
+                            accept(turn,origin);
+                        };
+                        vector<double> nearest;
+                        for (const auto& range : domain) {
+                            nearest.push_back(range.first);
+                            nearest.push_back(range.second);
+                        }
+                        for (size_t k=0;k<m;++k) {
+                            if (k==i || k==j || (k<j && direct_pair(i,k)) || (k<i && direct_pair(j,k)))
+                                continue;
+                            const size_t c=curved[k];
+                            if (!catalog.compatible(a,c) || !catalog.compatible(b,c) ||
+                                (catalog.shares_moving_center(a,b) && catalog.shares_moving_center(a,c)))
+                                continue;
+                            auto local_domain=intersection(domain,domains[k]);
+                            intersect_loci(local_domain,catalog,a,c);
+                            intersect_loci(local_domain,catalog,b,c);
+                            if (local_domain.empty()) continue;
+                            active={&relations[a],&relations[b],&relations[c]};
+                            active_count=3;
+                            if (relations[c].kind!=Kind::arc_line) {
+                                solve_local_triple(local_domain);
+                                continue;
+                            }
+                            finite_span(local_domain,path,moving_feature(c),fixed_feature(c));
+                            if (local_domain.empty()) continue;
+                            const auto wave=arc_clearance(path,relations[c],moving_feature(c),fixed_feature(c));
+                            vector<double> roots;
+                            const bool crosses=any_of(local_domain.begin(),local_domain.end(),[&](Range range) {
+                                const auto [lo,hi]=wave.extent(range);
+                                return lo<=margin && hi>=-margin;
+                            });
+                            if (crosses) {
+                                ++equations;
+                                wave.roots(0.,roots);
+                            }
+                            for (double angle : roots)
+                                if (contains_angle(local_domain,angle)) {
+                                    contact_path_roots.fetch_add(1,memory_order_relaxed);
+                                    emit_on_path(angle);
+                                }
+                            for (auto [lo,hi] : local_domain) {
+                                nearest.push_back(lo);
+                                nearest.push_back(hi);
+                                const double minimum=wrap_angle_0_2pi(atan2(wave.s,wave.c)+PI);
+                                if (minimum>lo && minimum<hi && wave.at(minimum)>=0.)
+                                    nearest.push_back(minimum);
+                            }
+                        }
+                        if (!feasible_pose) {
+                            // Keep two exact contacts when a third cannot be
+                            // made. Endpoints and stationary gaps are events
+                            // on the path, not angular step samples.
+                            active={&relations[a],&relations[b],nullptr};
+                            active_count=2;
+                            sort(nearest.begin(),nearest.end());
+                            nearest.erase(unique(nearest.begin(),nearest.end()),nearest.end());
+                            for (double angle : nearest) emit_on_path(angle);
+                        }
+                    }
+                }
+            } else if (!circle && m>=3 && start[0]<=2) {
                 const size_t attempt_pair=start[0]==2 ? start[1] : 0;
                 for (size_t i=attempt_pair/m;i+2<m;++i) {
                     const size_t j0=i==attempt_pair/m ? max(i+1,attempt_pair%m) : i+1;

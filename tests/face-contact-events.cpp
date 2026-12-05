@@ -148,6 +148,42 @@ static void test_flip_equivalence() {
     assert(!same_fitted_form(rounded,mirrored));
 }
 
+static void test_contact_paths() {
+    using namespace contact_paths;
+    auto angles=intersection(interval(-.4,.4),{{0.,.7},{pi2-.2,pi2}});
+    assert(angles.size()==2);
+    assert(contains_angle(angles,-.15) && !contains_angle(angles,-.3));
+    clip(angles,Wave{0.,1.,0.},.96,.999);
+    assert(contains_angle(angles,.2) && !contains_angle(angles,0.));
+
+    const vector<ContactPrimitive> moving{CircleContact{{0,0},1.},CircleContact{{4,0},1.}};
+    const vector<ContactPrimitive> fixed{
+        LineContact{{0,-20},{0,20},{1,0},0.,0.},
+        LineContact{{-20,0},{20,0},{0,1},0.,0.},
+        LineContact{{5,-20},{5,20},{1,0},5.,0.}};
+    const Catalog catalog(moving,fixed);
+    assert(fixes_translation(catalog,0,4));
+    const auto path=between(catalog,0,4);
+    const double angle=.2;
+    const contact_events::Rotation turn{cos(angle),sin(angle)};
+    const auto [a,b]=pair{catalog.relations[0],catalog.relations[4]};
+    const Vec2 origin=path.at(angle);
+    for (const auto& r : {a,b})
+        assert(contact_events::valid_contact(r,catalog.moving[r.moving],catalog.fixed[r.fixed],turn,origin));
+    const auto& third=catalog.relations[5];
+    vector<double> roots;
+    arc_clearance(path,third,catalog.moving[third.moving],catalog.fixed[third.fixed]).roots(0.,roots);
+    assert(roots.empty()); // radius 4 falls short of the third plane at every heading
+    Angles open{{0.,1.}};
+    remove_rectangle(open,Path{Wave{0.,0.,1.},Wave{}},Window{{.1,-.1},{.6,.1}});
+    assert(contains_angle(open,.02) && !contains_angle(open,.4) && contains_angle(open,.9));
+    const vector<ContactPrimitive> remote{fixed.front(),CircleContact{{50,0},2.}};
+    const Catalog mixed(moving,remote);
+    auto same_pose=interval(0.,pi2);
+    intersect_loci(same_pose,mixed,0,3);
+    assert(same_pose.empty());
+}
+
 static void test_single_contact_placement() {
     auto pb=parse_problem(JsonParser(R"({
         "box":{"inner_size_mm":[30,30,10],"max_lid_mm":0},
@@ -188,5 +224,6 @@ int main() {
     face_tiling::test_contact_events();
     face_tiling::test_contact_groups();
     face_tiling::test_flip_equivalence();
+    face_tiling::test_contact_paths();
     face_tiling::test_single_contact_placement();
 }

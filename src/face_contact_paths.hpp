@@ -1,0 +1,284 @@
+// Included inside face_tiling. A contact path uses an angular parameter, not
+// successive small rotations. Finite spans and occupied interiors clip it.
+namespace contact_paths {
+
+using contact_events::Catalog;
+using contact_events::Feature;
+using contact_events::Kind;
+using contact_events::Relation;
+using contact_events::Rotation;
+using Range=pair<double,double>;
+using Angles=vector<Range>;
+using Window=cavity_filter::Window;
+static constexpr double pi2=2.*PI;
+static constexpr double margin=4e-6;
+
+struct Wave {
+    double base=0.,c=0.,s=0.;
+
+    double at(double angle) const { return base+c*cos(angle)+s*sin(angle); }
+    Wave operator+(Wave b) const { return {base+b.base,c+b.c,s+b.s}; }
+    Wave operator*(double k) const { return {base*k,c*k,s*k}; }
+
+    Range extent(Range domain) const {
+        const double a=at(domain.first),b=at(domain.second);
+        double lo=min(a,b),hi=max(a,b);
+        const double radius=hypot(c,s);
+        const double peak=wrap_angle_0_2pi(atan2(s,c));
+        const double trough=wrap_angle_0_2pi(peak+PI);
+        if (peak>=domain.first && peak<=domain.second) hi=max(hi,base+radius);
+        if (trough>=domain.first && trough<=domain.second) lo=min(lo,base-radius);
+        return {lo,hi};
+    }
+
+    void roots(double value,vector<double>& out) const {
+        const double radius=hypot(c,s);
+        if (radius<=1e-12 || abs(value-base)>radius+1e-10) return;
+        const double peak=atan2(s,c);
+        const double angle=acos(clamp((value-base)/radius,-1.,1.));
+        out.push_back(wrap_angle_0_2pi(peak-angle));
+        out.push_back(wrap_angle_0_2pi(peak+angle));
+    }
+};
+
+struct Path {
+    Wave x,y;
+
+    Path point(Vec2 p) const { return {x+Wave{0.,p.x,-p.y},y+Wave{0.,p.y,p.x}}; }
+    Wave project(Vec2 axis) const { return x*axis.x+y*axis.y; }
+    Vec2 at(double angle) const { return {x.at(angle),y.at(angle)}; }
+
+    Window extent(Range angles) const {
+        const auto [x0,x1]=x.extent(angles);
+        const auto [y0,y1]=y.extent(angles);
+        return {{x0,y0},{x1,y1}};
+    }
+};
+
+static Angles interval(double start,double finish) {
+    const double span=finish-start;
+    if (span>=pi2) return {{0.,pi2}};
+    start=wrap_angle_0_2pi(start);
+    finish=start+span;
+    if (finish<pi2) return {{start,finish}};
+    return {{0.,finish-pi2},{start,pi2}};
+}
+
+static Angles intersection(const Angles& a,const Angles& b) {
+    Angles result;
+    for (const auto [lo,hi] : a) for (const auto [left,right] : b) {
+        const double start=max(lo,left);
+        const double end=min(hi,right);
+        if (start<=end) result.emplace_back(start,end);
+    }
+    return result;
+}
+
+static void clip(Angles& domain,Wave wave,double lo,double hi) {
+    Angles kept;
+    for (auto range : domain) {
+        const auto [minimum,maximum]=wave.extent(range);
+        if (maximum<lo || minimum>hi) continue;
+        if (minimum>=lo && maximum<=hi) {
+            kept.push_back(range);
+            continue;
+        }
+        vector<double> cuts{range.first,range.second};
+        wave.roots(lo,cuts);
+        wave.roots(hi,cuts);
+        erase_if(cuts,[&](double a){return a<range.first || a>range.second;});
+        sort(cuts.begin(),cuts.end());
+        cuts.erase(unique(cuts.begin(),cuts.end()),cuts.end());
+        for (size_t i=0;i<cuts.size();++i) {
+            const double a=cuts[i],value=wave.at(a);
+            if (value>=lo-1e-10 && value<=hi+1e-10) kept.emplace_back(a,a);
+            if (i+1<cuts.size()) {
+                const double b=cuts[i+1],middle=wave.at((a+b)*.5);
+                if (middle>=lo && middle<=hi) kept.emplace_back(a,b);
+            }
+        }
+    }
+    domain=sweep::merge(move(kept),true);
+}
+
+static Angles arc_angles(const Relation& r,const Feature& m,const Feature& f) {
+    constexpr double pad=2e-7;
+    if (r.kind==Kind::arc_line && m.arc) {
+        const Vec2 radial=f.line->normal*(-m.side);
+        const double from=atan2(radial.y,radial.x)-m.arc->start_angle;
+        return interval(from-max(0.,m.arc->sweep)-pad,from-min(0.,m.arc->sweep)+pad);
+    }
+    if (r.kind==Kind::line_arc && f.arc) {
+        const Vec2 radial=m.line->normal*(-f.side);
+        const double from=f.arc->start_angle-atan2(radial.y,radial.x);
+        return interval(from+min(0.,f.arc->sweep)-pad,from+max(0.,f.arc->sweep)+pad);
+    }
+    return {{0.,pi2}};
+}
+
+// With one arc held against a finite line, translation along that line is
+// still free. Each body point must be able to reach the box while it slides.
+static Angles first_contact(const Relation& r,const Feature& m,const Feature& f,
+                            const Poly& shape,Vec2 room) {
+    Angles angles=arc_angles(r,m,f);
+    if (r.kind!=Kind::arc_line) return angles;
+    const Vec2 offset=f.line->normal*r.signed_radius;
+    const Vec2 a=f.line->p0+offset,b=f.line->p1+offset;
+    for (const Vec2 point : shape.outer) {
+        if (angles.empty()) break;
+        const auto relative=Path{}.point(point-m.center);
+        clip(angles,relative.x,-max(a.x,b.x)-margin,room.x-min(a.x,b.x)+margin);
+        clip(angles,relative.y,-max(a.y,b.y)-margin,room.y-min(a.y,b.y)+margin);
+    }
+    return angles;
+}
+
+// Intersect the two translation loci before looking for a third feature.
+// A circle pair needs centre distance in [|r1-r2|,r1+r2]; a line and
+// circle need a line-to-centre distance no greater than the radius.
+static void intersect_loci(Angles& domain,const Catalog& catalog,size_t i,size_t j) {
+    if (domain.empty()) return;
+    const auto& a=catalog.relations[i];
+    const auto& b=catalog.relations[j];
+    const auto& am=catalog.moving[a.moving];
+    const auto& bm=catalog.moving[b.moving];
+    const auto& af=catalog.fixed[a.fixed];
+    const auto& bf=catalog.fixed[b.fixed];
+    if (a.kind==Kind::arc_arc && b.kind==Kind::arc_arc) {
+        const Vec2 fixed=af.center-bf.center,moving=am.center-bm.center;
+        const Wave distance=Path{}.point(moving).project(fixed)*-2.+
+            Wave{dot2(fixed,fixed)+dot2(moving,moving)};
+        const double near=max(0.,abs(abs(a.signed_radius)-abs(b.signed_radius))-margin);
+        const double far=abs(a.signed_radius)+abs(b.signed_radius)+margin;
+        const double roundoff=64.*numeric_limits<double>::epsilon()*
+            (abs(distance.base)+abs(distance.c)+abs(distance.s)+far*far);
+        clip(domain,distance,near*near-roundoff,far*far+roundoff);
+        return;
+    }
+    if (a.kind==Kind::arc_arc) {
+        intersect_loci(domain,catalog,j,i);
+        return;
+    }
+    if (b.kind==Kind::arc_arc) {
+        Wave clearance;
+        if (a.kind==Kind::arc_line)
+            clearance=Path{}.point(am.center-bm.center).project(af.line->normal)+
+                Wave{dot2(af.line->normal,bf.center)-af.line->offset-a.signed_radius};
+        else if (a.kind==Kind::line_arc)
+            clearance=Path{}.point(am.line->normal).project(bf.center-af.center)+
+                Wave{am.line->offset+a.signed_radius-dot2(am.line->normal,bm.center)};
+        else return;
+        const double radius=abs(b.signed_radius)+margin;
+        clip(domain,clearance,-radius,radius);
+        return;
+    }
+    // Exactly parallel fixed normals leave a slide at the headings where
+    // both offsets coincide. Near-parallel normals may intersect in the box.
+    if (a.kind==Kind::arc_line && b.kind==Kind::arc_line &&
+        cross2(af.line->normal,bf.line->normal)==0.) {
+        const Vec2 normal=af.line->normal;
+        const double side=copysign(1.,dot2(normal,bf.line->normal));
+        const Wave difference=Path{}.point(bm.center-am.center).project(normal)+
+            Wave{af.line->offset+a.signed_radius-side*(bf.line->offset+b.signed_radius)};
+        clip(domain,difference,-margin,margin);
+    }
+}
+
+static bool fixes_translation(const Catalog& catalog,size_t i,size_t j,double epsilon=1e-8) {
+    const auto& a=catalog.relations[i];
+    const auto& b=catalog.relations[j];
+    return a.kind==Kind::arc_line && b.kind==Kind::arc_line &&
+        abs(cross2(catalog.fixed[a.fixed].line->normal,catalog.fixed[b.fixed].line->normal))>=epsilon;
+}
+
+static Path between(const Catalog& catalog,size_t i,size_t j) {
+    const auto row=[&](size_t k) {
+        const auto& r=catalog.relations[k];
+        const auto& f=*catalog.fixed[r.fixed].line;
+        const auto m=Path{}.point(catalog.moving[r.moving].center).project(f.normal);
+        return pair{f.normal,Wave{f.offset+r.signed_radius,-m.c,-m.s}};
+    };
+    const auto [a,u]=row(i);
+    const auto [b,v]=row(j);
+    const double det=cross2(a,b);
+    return {(u*b.y+v*(-a.y))*(1./det),(u*(-b.x)+v*a.x)*(1./det)};
+}
+
+static Wave arc_clearance(Path path,const Relation& r,const Feature& m,const Feature& f) {
+    return path.point(m.center).project(f.line->normal)+Wave{-f.line->offset-r.signed_radius};
+}
+
+static void finite_span(Angles& domain,Path path,const Feature& m,const Feature& f) {
+    const Vec2 axis=perp_left(f.line->normal);
+    const auto [lo,hi]=minmax({dot2(axis,f.line->p0),dot2(axis,f.line->p1)});
+    clip(domain,path.point(m.center).project(axis),lo-margin,hi+margin);
+}
+
+static void remove_rectangle(Angles& domain,Path point,Window occupied) {
+    Angles blocked=domain;
+    clip(blocked,point.x,occupied.lo.x,occupied.hi.x);
+    clip(blocked,point.y,occupied.lo.y,occupied.hi.y);
+    if (blocked.empty()) return;
+    Angles remaining;
+    for (auto [lo,hi] : domain) {
+        for (const auto& [a,b] : blocked) {
+            if (b<=lo || a>=hi) continue;
+            if (a>lo) remaining.emplace_back(lo,a);
+            lo=max(lo,b);
+        }
+        if (lo<hi) remaining.emplace_back(lo,hi);
+        else if (lo==hi) {
+            const auto p=point.at(lo);
+            if (!(p.x>=occupied.lo.x && p.x<=occupied.hi.x &&
+                  p.y>=occupied.lo.y && p.y<=occupied.hi.y)) remaining.emplace_back(lo,hi);
+        }
+    }
+    domain=move(remaining);
+}
+
+static void clip_path(Angles& domain,Path path,const Poly& shape,Vec2 room,
+                      const vector<Vec2>& witnesses,const vector<Window>& blockers,
+                      const vector<Window>& supports,double support_area) {
+    for (const Vec2 p : shape.outer) {
+        if (domain.empty()) return;
+        const auto point=path.point(p);
+        clip(domain,point.x,-margin,room.x+margin);
+        clip(domain,point.y,-margin,room.y+margin);
+    }
+    if (!supports.empty()) erase_if(domain,[&](Range angles) {
+        Window sweep{{room.x,room.y},{0.,0.}};
+        for (const auto p : shape.outer) {
+            const auto extent=path.point(p).extent(angles);
+            sweep.lo={min(sweep.lo.x,extent.lo.x),min(sweep.lo.y,extent.lo.y)};
+            sweep.hi={max(sweep.hi.x,extent.hi.x),max(sweep.hi.y,extent.hi.y)};
+        }
+        return none_of(supports.begin(),supports.end(),[&](const Window& support) {
+            auto w=sweep.padded(margin).intersect(support);
+            return !w.empty() && (w.hi.x-w.lo.x)*(w.hi.y-w.lo.y)+margin>=support_area;
+        });
+    });
+    for (const Vec2 witness : witnesses) {
+        if (domain.empty()) return;
+        const auto point=path.point(witness);
+        Window swept{{room.x,room.y},{0.,0.}};
+        for (auto angles : domain) {
+            const auto extent=point.extent(angles);
+            swept.lo={min(swept.lo.x,extent.lo.x),min(swept.lo.y,extent.lo.y)};
+            swept.hi={max(swept.hi.x,extent.hi.x),max(swept.hi.y,extent.hi.y)};
+        }
+        for (const auto& blocker : blockers) {
+            if (domain.empty()) return;
+            if (!swept.intersect(blocker).empty()) remove_rectangle(domain,point,blocker);
+        }
+    }
+}
+
+static bool contains_angle(const Angles& domain,double yaw) {
+    const double a=wrap_angle_0_2pi(yaw);
+    return any_of(domain.begin(),domain.end(),[&](Range r) {
+        return (a>=r.first-1e-9 && a<=r.second+1e-9) ||
+               (a<1e-9 && r.second>=pi2-1e-9);
+    });
+}
+
+} // namespace contact_paths
