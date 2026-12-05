@@ -7812,10 +7812,14 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         return 0;
     }
     const double seconds=opts.time_sec.value_or(pb.cfg.time_budget_sec);
-    if (!(seconds>0 && seconds<=1e9)) throw runtime_error("INVALID: invalid face-tiling time budget");
+    if (!(seconds>=0 && seconds<=1e9)) throw runtime_error("INVALID: invalid face-tiling time budget");
     const int threads=max(1,opts.threads.value_or(pb.cfg.threads));
     const auto start=Clock::now();
-    const auto deadline=start+chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
+    const bool wall_limit=seconds>0;
+    const auto deadline=wall_limit
+        ? start+chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds))
+        : Clock::time_point::max();
+    if (!wall_limit) model.cavity_proof_ms=0.;
     const double checkpoint_seconds=checkpoint.empty() ? 0.0 : opts.checkpoint_every_sec.value_or(300.0);
     const auto checkpoint_interval=chrono::duration_cast<Clock::duration>(chrono::duration<double>(checkpoint_seconds));
     auto elapsed=[&] { return prior_seconds+chrono::duration<double>(Clock::now()-start).count(); };
@@ -8039,7 +8043,8 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         {"layout_symmetry_dedup",model.symmetry},
         {"face_equation_checks",static_cast<int64_t>(match_count)},
         {"coordinate_grid_samples",0},{"angle_grid_samples",0},{"threads",threads},
-        {"time_budget_sec",seconds},{"elapsed_sec",runtime},{"expanded_states",static_cast<int64_t>(expanded)},
+        {"time_budget_sec",seconds},{"wall_time_limit_enabled",wall_limit},
+        {"elapsed_sec",runtime},{"expanded_states",static_cast<int64_t>(expanded)},
         {"duplicates",static_cast<int64_t>(duplicate)},{"distinct_layouts",found},
         {"allow_layers",model.layered},{"room_inner_mm",Json::Array{pb.boxL,pb.boxW,pb.boxH}},
         {"absolute_max_height_mm",pb.zmax},{"closed_lid_layout_count",closed_count},

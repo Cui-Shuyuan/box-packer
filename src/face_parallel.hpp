@@ -166,6 +166,7 @@ static DfsResult search_first(const Model& model,GlobalVisited& visited,vector<L
                               chrono::steady_clock::duration checkpoint_interval,const DeferredParts& deferred_parts,
                               bool debug_profile,SaveProgress save_progress) {
     using Clock=chrono::steady_clock;
+    const bool wall_limit=deadline!=Clock::time_point::max();
     DfsResult result;
     result.workers.resize(threads);
     const bool rotate_parts=model.batch_by_part;
@@ -249,10 +250,12 @@ static DfsResult search_first(const Model& model,GlobalVisited& visited,vector<L
                     ProfileScope wait(profile,ProfilePhase::queue_wait);
                     unique_lock lock(frontier_lock);
                     ++waiting;
-                    ready.wait_until(lock,deadline,[&] {
+                    const auto work_available=[&] {
                         return stop.load(memory_order_relaxed) || checkpoint_requested.load(memory_order_relaxed)
                             || !queue.empty() || active==0;
-                    });
+                    };
+                    if (wall_limit) ready.wait_until(lock,deadline,work_available);
+                    else ready.wait(lock,work_available);
                     --waiting;
                     if (checkpoint_requested.load(memory_order_relaxed)) {
                         park_for_checkpoint(lock,profile);
@@ -358,7 +361,8 @@ static DfsResult search_first(const Model& model,GlobalVisited& visited,vector<L
                         deferred_parts.contains(model.lazy_type_order[task.cursor.after[0]]);
                     if (rotate_parts) ++worker.part_batches[model.lazy_type_order[task.cursor.after[0]]];
                     bool interrupted=false;
-                    const auto slice_end=rotate_parts ? Clock::now()+chrono::seconds(2) : Clock::time_point::max();
+                    const auto slice_end=rotate_parts && wall_limit
+                        ? Clock::now()+chrono::seconds(2) : Clock::time_point::max();
                     auto children=model.placements(parent,worker.equations,deadline,&interrupted,&stop,
                                                   false,model.uses_cursor() ? &task.cursor : nullptr,slice_end,
                                                   &cavity_memo,profile);
