@@ -223,6 +223,18 @@ static void test_mixed_contact_envelopes() {
     assert(blocked.center_region(0).empty());
 }
 
+static void test_guarded_slide_sweep() {
+    const Poly piece{{{0.,0.},{2.,0.},{2.,2.},{0.,2.}},{}};
+    const Poly obstacle{{{4.,0.},{6.,0.},{6.,2.},{4.,2.}},{}};
+    const Layout prior{Tile(0,obstacle,0.,2.)};
+    const Model::Slide slide{{0.,0.},{1.,0.},{0.,8.}};
+    constexpr double guard=4e-6;
+    const auto free=Model::collision_free_ranges(piece,slide,0.,2.,prior,guard);
+    assert(free.size()==2);
+    assert(abs(free[0].second-(2.+guard))<1e-9);
+    assert(abs(free[1].first-(6.-guard))<1e-9);
+}
+
 static void test_single_contact_placement() {
     auto pb=parse_problem(JsonParser(R"({
         "box":{"inner_size_mm":[30,30,10],"max_lid_mm":0},
@@ -272,5 +284,6 @@ int main() {
     face_tiling::test_flip_equivalence();
     face_tiling::test_contact_paths();
     face_tiling::test_mixed_contact_envelopes();
+    face_tiling::test_guarded_slide_sweep();
     face_tiling::test_single_contact_placement();
 }

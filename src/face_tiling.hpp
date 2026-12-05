@@ -486,6 +486,7 @@ struct Model {
     bool use_contact_groups=false;
     mutable atomic<uint64_t> contact_event_pairs{0},contact_event_circle_pairs{0},
         contact_event_triples{0},contact_event_candidates{0};
+    mutable atomic<uint64_t> exact_contact_slides{0},surviving_contact_slides{0};
     mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
     mutable atomic<uint64_t> contact_paths_started{0},contact_paths_survived{0},contact_path_roots{0};
     mutable atomic<uint64_t> mixed_paths_started{0},mixed_paths_survived{0};
@@ -2496,7 +2497,8 @@ struct Model {
     }
 
     static vector<Interval> collision_free_ranges(const Poly& shape, const Slide& slide,
-                                                  double z,double height,const Layout& prior) {
+                                                  double z,double height,const Layout& prior,
+                                                  double guard=0.) {
         Vec2 lo{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()};
         Vec2 hi{-lo.x,-lo.y};
         for (Vec2 point : shape.outer) {
@@ -2511,10 +2513,12 @@ struct Model {
             if (min(z+height,placed.top())-max(z,placed.z)<=geometric_epsilon ||
                 !bbox_overlap2(swept_bounds,placed.poly(),0)) continue;
             sweep::for_span_pairs(shape,placed.poly(),slide.direction,slide.offset,
-                [&](const sweep::Span& a,const sweep::Span& b,double) {
+                [&](const sweep::Span& a,const sweep::Span& b,double slab_height) {
+                    if (slab_height<=2.*guard) return false;
                     const auto ban=sweep::forbidden(a,b);
-                    if (ban.first<slide.range.second && ban.second>slide.range.first)
-                        blocked.push_back(ban);
+                    const double lo=ban.first+guard,hi=ban.second-guard;
+                    if ((guard==0. || lo<hi) && lo<slide.range.second && hi>slide.range.first)
+                        blocked.emplace_back(lo,hi);
                     return false;
                 });
         }
@@ -8067,6 +8071,8 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         if (model.use_contact_events)
             result["contact_events"]=Json::Object{
                 {"fixed_angle_pairs",model.contact_event_pairs.load(memory_order_relaxed)},
+                {"exact_slide_sweeps",model.exact_contact_slides.load(memory_order_relaxed)},
+                {"surviving_exact_slides",model.surviving_contact_slides.load(memory_order_relaxed)},
                 {"circle_center_pairs",model.contact_event_circle_pairs.load(memory_order_relaxed)},
                 {"angular_triples",model.contact_event_triples.load(memory_order_relaxed)},
                 {"accepted_poses",model.contact_event_candidates.load(memory_order_relaxed)}};

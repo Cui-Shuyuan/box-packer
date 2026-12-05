@@ -287,9 +287,10 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     vector<bool> possible;
                     vector<bool> locking;
                     Vec2 origin_lo,origin_hi;
+                    optional<Poly> rotated;
                 };
                 map<pair<double,double>,AngleScreen> screens;
-                const auto screen_at=[&](contact_events::Rotation turn) -> const AngleScreen& {
+                const auto screen_at=[&](contact_events::Rotation turn) -> AngleScreen& {
                     auto [entry,fresh]=screens.try_emplace({turn.c,turn.s});
                     auto& screen=entry->second;
                     if (!fresh) return screen;
@@ -407,13 +408,48 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     }
                     return pair{slide,move(free)};
                 };
+                const auto intersect_ranges=[](const vector<Interval>& a,const vector<Interval>& b) {
+                    vector<Interval> out;
+                    size_t i=0,j=0;
+                    while (i<a.size() && j<b.size()) {
+                        const double lo=max(a[i].first,b[j].first),hi=min(a[i].second,b[j].second);
+                        if (lo<=hi) out.emplace_back(lo,hi);
+                        if (a[i].second<b[j].second) ++i;
+                        else ++j;
+                    }
+                    return out;
+                };
+                const auto sweep_slide=[&](AngleScreen& screen,contact_events::Rotation turn,
+                                            Slide slide,const vector<Interval>& coarse) {
+                    using contact_paths::margin;
+                    if (!screen.rotated) screen.rotated=rotate(form.poly,turn.c,turn.s);
+                    const auto& shape=*screen.rotated;
+                    slide.range={coarse.front().first-margin,coarse.back().second+margin};
+                    exact_contact_slides.fetch_add(1,memory_order_relaxed);
+                    auto free=intersect_ranges(coarse,collision_free_ranges(shape,slide,z,form.height,prior,margin));
+                    if (!free.empty() && z!=0.) {
+                        vector<Interval> supported;
+                        slide.range={free.front().first-margin,free.back().second+margin};
+                        const double required=max(0.,minimum_support-margin);
+                        for (const auto& lower : prior) {
+                            if (abs(z-lower.top())>geometric_epsilon ||
+                                poly_area_abs(lower.poly())+geometric_epsilon<required) continue;
+                            auto ranges=sweep::covered_support(shape,lower.poly(),slide.direction,
+                                                               slide.offset,slide.range,required);
+                            for (auto [lo,hi] : ranges) supported.emplace_back(lo-margin,hi+margin);
+                        }
+                        free=intersect_ranges(free,sweep::merge(move(supported),true));
+                    }
+                    if (!free.empty()) surviving_contact_slides.fetch_add(1,memory_order_relaxed);
+                    return free;
+                };
                 const size_t lock_count=circle ? n : catalog.locks.size();
                 for (size_t i=start[1];i<lock_count;++i) {
                     const auto lock=circle ? contact_events::Catalog::Lock{i,{}} : catalog.locks[i];
                     cursor.after={slot,fi,zi,0,i,i==start[1] ? start[2] : 0};
                     if (stop()) return candidates;
                     worked=true;
-                    const auto& screen=screen_at(lock.turn);
+                    auto& screen=screen_at(lock.turn);
                     if (!screen.possible[lock.relation]) continue;
                     optional<pair<Slide,vector<Interval>>> localized;
                     ContactLocus primary;
@@ -426,6 +462,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         }
                     }
                     const size_t first=i==start[1] ? start[2] : (circle ? i+1 : 0);
+                    optional<vector<Interval>> swept;
                     for (size_t j=first;j<n;++j) {
                         cursor.after={slot,fi,zi,0,i,j};
                         if (stop()) return candidates;
@@ -443,7 +480,9 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         const auto& second=relations[j];
                         const auto q=contact_events::locus(second,catalog.moving[second.moving],
                                                             catalog.fixed[second.fixed],lock.turn);
-                        const auto& [slide,free]=*localized;
+                        const auto& [slide,coarse]=*localized;
+                        if (q.kind==ContactLocus::Kind::Line && abs(cross2(primary.normal,q.normal))<1e-10)
+                            continue;
                         const auto point_on_slide=[&](const Interval& range) {
                             if (q.kind==ContactLocus::Kind::Line) {
                                 const double base=dot2(q.normal,slide.offset)-q.offset;
@@ -458,6 +497,12 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                                                   len2(delta-slide.direction*range.second));
                             return low<=q.radius+contact_paths::margin && high>=q.radius-contact_paths::margin;
                         };
+                        if (!swept) {
+                            if (none_of(coarse.begin(),coarse.end(),point_on_slide)) continue;
+                            swept=sweep_slide(screen,lock.turn,slide,coarse);
+                            if (swept->empty()) break;
+                        }
+                        const auto& free=*swept;
                         if (none_of(free.begin(),free.end(),point_on_slide)) continue;
                         ++equations;
                         contact_event_pairs.fetch_add(1,memory_order_relaxed);
