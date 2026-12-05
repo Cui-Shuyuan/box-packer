@@ -429,7 +429,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             const auto& curved=catalog.curved;
             const size_t m=curved.size();
             optional<contact_paths::Reachable> reachable;
-            if (groups && !circle && start[0]<=2)
+            if (groups && !circle && m>=2 && start[0]<=2)
                 reachable.emplace(catalog,form.poly,Vec2{width,depth},witnesses,blockers,
                                   support_bounds,minimum_support);
             if (reachable && start[0]<=1) {
@@ -527,16 +527,19 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         worked=true;
                         const size_t a=curved[i],b=curved[j];
                         if (!catalog.compatible(a,b)) continue;
+                        const bool direct=direct_pair(i,j);
+                        const auto common=direct ? 0 : reachable->common_bins(a,b);
+                        if (!direct && !common) continue;
                         auto domain=intersection(domains[i],domains[j]);
                         intersect_loci(domain,catalog,a,b);
                         if (domain.empty()) continue;
-                        if (!direct_pair(i,j)) {
+                        if (!direct) {
                             // Construct the feasible enclosure of the first
                             // two contacts once, independent of the third.
                             if (j+1>=m) continue;
                             const bool shared=catalog.shares_moving_center(a,b);
                             mixed_paths_started.fetch_add(1,memory_order_relaxed);
-                            const auto region=reachable->pair_regions(a,b,domain);
+                            const auto region=reachable->pair_regions(a,b,domain,common);
                             if (region.empty()) continue;
                             mixed_paths_survived.fetch_add(1,memory_order_relaxed);
                             for (const auto& [c,nearby] : reachable->neighbors(region,b)) {

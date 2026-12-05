@@ -86,21 +86,33 @@ struct Intersections {
     size_t count=0;
 };
 
-static Intersections pair_bounds(const MotionLocus& a,const MotionLocus& b,Range angle,Window fallback) {
-    if (a.circle && !b.circle) return pair_bounds(b,a,angle,fallback);
-    const auto u=bound(a.track,angle),v=bound(b.track,angle);
+struct LocusBounds {
+    bool circle;
+    Bounds2 track;
+    Bound offset;
+    double radius;
+};
+
+static LocusBounds enclose(const MotionLocus& locus,Range angle) {
+    return {locus.circle,bound(locus.track,angle),
+            locus.circle ? Bound{0.,0.} : bound(locus.offset,angle),locus.radius};
+}
+
+static Intersections pair_bounds(const LocusBounds& a,const LocusBounds& b,Window fallback) {
+    if (a.circle && !b.circle) return pair_bounds(b,a,fallback);
+    const auto u=a.track,v=b.track;
     if (!a.circle && !b.circle) {
         const auto inverse=u.cross(v).inverse();
         if (!inverse) return {{fallback},1};
-        const auto d=bound(a.offset,angle),e=bound(b.offset,angle);
-        const Bounds2 location{(d*v.y-u.y*e)*(*inverse),(u.x*e-d*v.x)*(*inverse)};
+        const Bounds2 location{(a.offset*v.y-u.y*b.offset)*(*inverse),
+                               (u.x*b.offset-a.offset*v.x)*(*inverse)};
         return {{location.window()},1};
     }
     Bounds2 base,direction;
     Bound height_sq;
     double tolerance;
     if (!a.circle) {
-        const auto distance=u.dot(v)-bound(a.offset,angle);
+        const auto distance=u.dot(v)-a.offset;
         base=v-u*distance;
         direction=u.perpendicular();
         height_sq=Bound{b.radius*b.radius,b.radius*b.radius}-distance.square();
@@ -126,6 +138,10 @@ static Intersections pair_bounds(const MotionLocus& a,const MotionLocus& b,Range
     return {{(base+step).window(),(base-step).window()},2};
 }
 
+static Intersections pair_bounds(const MotionLocus& a,const MotionLocus& b,Range angle,Window fallback) {
+    return pair_bounds(enclose(a,angle),enclose(b,angle),fallback);
+}
+
 struct Region {
     size_t heading;
     Window origins;
@@ -136,12 +152,18 @@ struct Region {
 class Reachable {
     static constexpr unsigned refinement=6;
     static constexpr size_t node_count=size_t{1}<<(refinement+1);
+    static constexpr size_t anchor_intervals=16;
 
     struct Heading {
         Range angle;
         Bound c,s;
         Window room,footprint;
         vector<Window> features,witnesses;
+        vector<optional<LocusBounds>> constraints;
+    };
+    struct Anchor {
+        array<Window,anchor_intervals> origins;
+        uint32_t mask=0;
     };
 
     const Catalog& catalog;
@@ -152,6 +174,7 @@ class Reachable {
     const vector<Window>& supports;
     double support_area;
     vector<optional<Heading>> headings;
+    vector<optional<Anchor>> anchors;
     vector<MotionLocus> loci;
     vector<Window> targets;
     vector<Window> indexed_targets;
@@ -171,7 +194,7 @@ class Reachable {
         return {target.lo-source.hi,target.hi-source.lo};
     }
 
-    const Heading& heading(size_t node,Range angle) {
+    Heading& heading(size_t node,Range angle) {
         auto& entry=headings[node];
         if (entry) return *entry;
         Heading h{};
@@ -192,6 +215,7 @@ class Reachable {
             h.features.push_back(rotate(bounds({feature.lo,feature.hi}),h).window());
         for (const Vec2 witness : witnesses)
             h.witnesses.push_back(rotate(point(witness),h).window());
+        h.constraints.resize(loci.size());
         return entry.emplace(move(h));
     }
 
@@ -254,14 +278,44 @@ class Reachable {
         return delta.norm_sq().hits(near*near,far*far);
     }
 
-    void trace(size_t a,size_t b,const Angles& domain,size_t node,Range angle,vector<Region>& out) {
+    static Range bin(size_t i) {
+        return {pi2*i/anchor_intervals,pi2*(i+1)/anchor_intervals};
+    }
+
+    const Anchor& anchor(size_t id) {
+        auto& cached=anchors[id];
+        if (cached) return *cached;
+        auto& result=cached.emplace();
+        const auto& r=catalog.relations[id];
+        const auto angles=arc_angles(r,catalog.moving[r.moving],catalog.fixed[r.fixed]);
+        for (size_t i=0;i<anchor_intervals;++i) {
+            const auto angle=bin(i);
+            if (none_of(angles.begin(),angles.end(),[&](Range q) {
+                    return angle.first<=q.second+1e-9 && q.first<=angle.second+1e-9;
+                })) continue;
+            const auto& h=heading(anchor_intervals+i,angle);
+            const auto w=can_place(contact_box(id,h),h);
+            if (w.empty() || !reaches(id,w,h)) continue;
+            result.origins[i]=w;
+            result.mask|=uint32_t{1}<<i;
+        }
+        return result;
+    }
+
+    void trace(size_t a,size_t b,const Angles& domain,size_t node,Range angle,
+               Window parent,vector<Region>& out) {
         if (none_of(domain.begin(),domain.end(),[&](Range r) {
                 return angle.first<=r.second+1e-9 && r.first<=angle.second+1e-9;
             })) return;
-        const auto& h=heading(node,angle);
-        const auto possible=contact_box(a,h).intersect(contact_box(b,h)).intersect(h.room);
+        auto& h=heading(node,angle);
+        const auto possible=contact_box(a,h).intersect(contact_box(b,h)).intersect(h.room).intersect(parent);
         if (possible.empty()) return;
-        const auto branches=pair_bounds(loci[a],loci[b],angle,possible);
+        const auto constraint=[&](size_t id) -> const LocusBounds& {
+            auto& slot=h.constraints[id];
+            if (!slot) slot=enclose(loci[id],angle);
+            return *slot;
+        };
+        const auto branches=pair_bounds(constraint(a),constraint(b),possible);
         array<Window,2> reachable;
         size_t n=0;
         for (size_t i=0;i<branches.count;++i) {
@@ -274,8 +328,9 @@ class Reachable {
             return;
         }
         const double mid=(angle.first+angle.second)*.5;
-        trace(a,b,domain,node*2,{angle.first,mid},out);
-        trace(a,b,domain,node*2+1,{mid,angle.second},out);
+        const auto remaining=n==1 ? reachable[0] : cover(reachable[0],reachable[1]);
+        trace(a,b,domain,node*2,{angle.first,mid},remaining,out);
+        trace(a,b,domain,node*2+1,{mid,angle.second},remaining,out);
     }
 
     Window center_extent(size_t id) const {
@@ -298,7 +353,7 @@ public:
     Reachable(const Catalog& catalog,const Poly& shape,Vec2 room,const vector<Vec2>& witnesses,
               const vector<Window>& blockers,const vector<Window>& supports,double support_area)
         : catalog(catalog),shape(shape),room(room),witnesses(witnesses),blockers(blockers),supports(supports),
-          support_area(support_area),headings(node_count) {
+          support_area(support_area),headings(node_count),anchors(catalog.relations.size()) {
         for (size_t id=0;id<catalog.relations.size();++id) {
             const auto& r=catalog.relations[id];
             loci.push_back(r.kind==Kind::line_line ? MotionLocus{} : motion_locus(catalog,id));
@@ -319,10 +374,30 @@ public:
         }
     }
 
-    vector<Region> pair_regions(size_t a,size_t b,const Angles& domain) {
+    uint32_t common_bins(size_t a,size_t b) {
+        const auto& first=anchor(a);
+        const auto& second=anchor(b);
+        auto common=first.mask&second.mask;
+        for (size_t i=0;i<anchor_intervals;++i) {
+            const auto bit=uint32_t{1}<<i;
+            if ((common&bit) && first.origins[i].intersect(second.origins[i]).empty())
+                common&=~bit;
+        }
+        return common;
+    }
+
+    vector<Region> pair_regions(size_t a,size_t b,const Angles& domain,uint32_t common) {
         vector<Region> out;
-        trace(a,b,domain,1,{0.,pi2},out);
+        const auto& first=anchor(a);
+        const auto& second=anchor(b);
+        for (size_t i=0;i<anchor_intervals;++i)
+            if (common&(uint32_t{1}<<i))
+                trace(a,b,domain,anchor_intervals+i,bin(i),first.origins[i].intersect(second.origins[i]),out);
         return out;
+    }
+
+    vector<Region> pair_regions(size_t a,size_t b,const Angles& domain) {
+        return pair_regions(a,b,domain,common_bins(a,b));
     }
 
     Angles next(size_t relation,const vector<Region>& regions,const Angles& domain) const {
@@ -364,21 +439,16 @@ public:
     Window center_region(size_t id) {
         const auto& r=catalog.relations[id];
         const auto& m=catalog.moving[r.moving];
-        const auto& f=catalog.fixed[r.fixed];
         const Window target=center_extent(id);
-        const auto angles=arc_angles(r,m,f);
         Window result{{1.,1.},{0.,0.}};
         // The cover spans the entire rotation domain. Each box retains
         // all centres that may fit at some heading in its interval.
-        constexpr size_t slices=16;
-        for (size_t i=0;i<slices;++i) {
-            const Range range{pi2*i/slices,pi2*(i+1)/slices};
-            if (none_of(angles.begin(),angles.end(),[&](Range a) {
-                    return range.first<=a.second+1e-9 && a.first<=range.second+1e-9;
-                })) continue;
-            const auto& h=heading(slices+i,range);
+        const auto& first=anchor(id);
+        for (size_t i=0;i<anchor_intervals;++i) {
+            if (!(first.mask&(uint32_t{1}<<i))) continue;
+            const auto& h=heading(anchor_intervals+i,bin(i));
             const auto rotated=rotate(point(m.center),h).window();
-            auto origin=can_place(offsets(target,rotated).padded(margin),h);
+            const auto origin=first.origins[i].intersect(offsets(target,rotated).padded(margin));
             if (origin.empty()) continue;
             const auto w=translated(origin,rotated).padded(margin).intersect(target);
             if (!w.empty()) result=result.empty() ? w : cover(result,w);
