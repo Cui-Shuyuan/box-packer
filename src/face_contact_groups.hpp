@@ -6,6 +6,109 @@ using contact_events::Kind;
 using contact_events::Relation;
 using contact_events::Rotation;
 
+// Only absorb floating-point roundoff in a rigid transform. Packing,
+// fitting and contact tolerances have no role in flip equivalence.
+static constexpr double flip_roundoff=16.*numeric_limits<double>::epsilon();
+
+struct FlipAlignment {
+    Rotation turn;
+    Vec2 from,to;
+
+    bool maps(Vec2 a,Vec2 b) const {
+        const double scale=max({1.,abs(a.x),abs(a.y),abs(b.x),abs(b.y),
+                               abs(from.x),abs(from.y),abs(to.x),abs(to.y)});
+        return len2(turn.apply(a-from)-(b-to))<=flip_roundoff*scale;
+    }
+};
+
+template<class T,class Match>
+static bool same_members(const vector<T>& a,const vector<T>& b,Match matches) {
+    if (a.size()!=b.size()) return false;
+    vector<bool> used(b.size());
+    for (const auto& item : a) {
+        size_t i=0;
+        while (i<b.size() && (used[i] || !matches(item,b[i]))) ++i;
+        if (i==b.size()) return false;
+        used[i]=true;
+    }
+    return true;
+}
+
+static bool same_primitive(const ContourFeature& a,const ContourFeature& b,const FlipAlignment& rigid) {
+    using Type=ContourFeature::Kind;
+    if (a.kind!=b.kind || a.candidate_anchor!=b.candidate_anchor) return false;
+    if (a.kind==Type::Line)
+        return (rigid.maps(a.p0,b.p0) && rigid.maps(a.p1,b.p1)) ||
+               (rigid.maps(a.p0,b.p1) && rigid.maps(a.p1,b.p0));
+    if (a.kind!=Type::Circle && a.kind!=Type::Arc) return false;
+    if (a.radius!=b.radius || !rigid.maps(a.center,b.center)) return false;
+    if (a.kind==Type::Circle) return true;
+    if (abs(a.sweep_deg)!=abs(b.sweep_deg)) return false;
+    const auto radial=[](double degrees) {
+        const double angle=remainder(degrees,360.)*PI/180.;
+        return Vec2{cos(angle),sin(angle)};
+    };
+    const double start=signbit(a.sweep_deg)==signbit(b.sweep_deg)
+        ? b.start_angle_deg : b.start_angle_deg+b.sweep_deg;
+    return len2(rigid.turn.apply(radial(a.start_angle_deg))-radial(start))<=flip_roundoff;
+}
+
+// The flipped form already includes the mirror. Prove that a proper planar
+// rotation and translation align both the collision geometry and the fitted
+// primitives. A matching exterior alone says nothing about cutouts.
+static bool same_fitted_form(const Form& original,const Form& flipped) {
+    if (!original.contour_features || !flipped.contour_features || original.height!=flipped.height)
+        return false;
+    const auto& a=original.poly.outer;
+    const auto& b=flipped.poly.outer;
+    if (a.size()!=b.size() || a.size()<3) return false;
+    size_t axis=0;
+    for (size_t i=1;i<a.size();++i)
+        if (len2(a[i]-a[0])>len2(a[axis]-a[0])) axis=i;
+    if (!axis) return false;
+    const Vec2 from=a[axis]-a[0];
+    const double length=len2(from);
+    for (size_t i=0;i<b.size();++i) {
+        const Vec2 to=b[(i+axis)%b.size()]-b[i];
+        const double target_length=len2(to);
+        if (target_length==0. || abs(length-target_length)>flip_roundoff*max(length,target_length))
+            continue;
+        const FlipAlignment rigid{contact_events::align(from/length,to/target_length),a[0],b[i]};
+        const auto same_ring=[&](const vector<Vec2>& p,const vector<Vec2>& q,size_t first) {
+            for (size_t k=0;k<p.size();++k)
+                if (!rigid.maps(p[k],q[(first+k)%q.size()])) return false;
+            return true;
+        };
+        if (!same_ring(a,b,i)) continue;
+        const auto& front=*original.contour_features;
+        const auto& back=*flipped.contour_features;
+        if (front.holes.size()!=original.poly.holes.size() || back.holes.size()!=flipped.poly.holes.size())
+            continue;
+        const auto same_features=[&](const auto& p,const auto& q) {
+            return same_members(p,q,[&](const auto& u,const auto& v){return same_primitive(u,v,rigid);});
+        };
+        if (!same_features(front.outer,back.outer)) continue;
+        vector<bool> used(flipped.poly.holes.size());
+        bool holes_match=original.poly.holes.size()==used.size();
+        for (size_t h=0;holes_match && h<original.poly.holes.size();++h) {
+            const auto& p=original.poly.holes[h];
+            holes_match=false;
+            for (size_t j=0;j<used.size() && !holes_match;++j) {
+                const auto& q=flipped.poly.holes[j];
+                if (used[j] || p.size()!=q.size()) continue;
+                for (size_t first=0;first<q.size();++first) {
+                    if (!same_ring(p,q,first) || !same_features(front.holes[h],back.holes[j])) continue;
+                    used[j]=true;
+                    holes_match=true;
+                    break;
+                }
+            }
+        }
+        if (holes_match) return true;
+    }
+    return false;
+}
+
 // A line keeps its physical face ID. Arc spans sharing a centre on the
 // same piece use one ID; their own span, radius and side still validate fit.
 static vector<size_t> feature_ids(const vector<ContactPrimitive>& primitives) {

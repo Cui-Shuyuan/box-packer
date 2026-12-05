@@ -64,6 +64,7 @@ struct Form {
     // Candidate-generation features in the same local frame as poly.  Null
     // means fall back to raw contour edges.
     shared_ptr<const ContourFeatureSet> contour_features;
+    bool equivalent_flip=false;
 };
 struct FeatureContactSet {
     vector<ContactPrimitive> primitives;
@@ -962,10 +963,13 @@ struct Model {
                         reflect(flipped.outer);
                         for (auto& hole : flipped.holes) reflect(hole);
                         options.push_back({move(flipped),shape.height});
-                        if (use_contour_features && shape.contour_features.present)
+                        if (use_contour_features && shape.contour_features.present) {
                             options.back().contour_features=
                                 make_shared<const ContourFeatureSet>(
                                     mirrored_contour_features(shape.contour_features));
+                            options.back().equivalent_flip=
+                                contact_groups::same_fitted_form(options.front(),options.back());
+                        }
                     }
                 }
             }
@@ -8062,10 +8066,17 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                 {"circle_center_pairs",model.contact_event_circle_pairs.load(memory_order_relaxed)},
                 {"angular_triples",model.contact_event_triples.load(memory_order_relaxed)},
                 {"accepted_poses",model.contact_event_candidates.load(memory_order_relaxed)}};
-        if (model.use_contact_groups)
+        if (model.use_contact_groups) {
+            Json::Array equivalent_flip_types;
+            for (size_t type=0;type<model.shapes.size();++type)
+                if (any_of(model.shapes[type].begin(),model.shapes[type].end(),
+                           [](const Form& form){return form.equivalent_flip;}))
+                    equivalent_flip_types.emplace_back(pb.parts[type].id);
             result["contact_groups"]=Json::Object{
                 {"physical_groups",model.contact_group_count.load(memory_order_relaxed)},
-                {"fallback_poses",model.contact_group_fallbacks.load(memory_order_relaxed)}};
+                {"fallback_poses",model.contact_group_fallbacks.load(memory_order_relaxed)},
+                {"equivalent_flip_types",move(equivalent_flip_types)}};
+        }
         result["peak_active_workers"]=dfs.peak_active;
         if (opts.debug_profile) {
             result["debug_profile"]=debug_report(dfs,runtime-prior_seconds);

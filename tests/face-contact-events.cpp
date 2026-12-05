@@ -84,6 +84,70 @@ static void test_contact_groups() {
     assert(nearest==3.);
 }
 
+static Form reflected_form(const Form& front) {
+    Form back=front;
+    const auto reflect=[](auto& ring) {
+        for (auto& p : ring) p.x=-p.x;
+        reverse(ring.begin(),ring.end());
+    };
+    reflect(back.poly.outer);
+    for (auto& hole : back.poly.holes) reflect(hole);
+    back.contour_features=make_shared<ContourFeatureSet>(mirrored_contour_features(*front.contour_features));
+    return back;
+}
+
+static void test_flip_equivalence() {
+    using Kind=ContourFeature::Kind;
+    using contact_groups::same_fitted_form;
+    const auto line=[](Vec2 a,Vec2 b) { ContourFeature f; f.kind=Kind::Line; f.p0=a; f.p1=b; return f; };
+    const auto ring_features=[&](const vector<Vec2>& p) {
+        vector<ContourFeature> lines;
+        for (size_t i=0;i<p.size();++i) lines.push_back(line(p[i],p[(i+1)%p.size()]));
+        return lines;
+    };
+    Form rectangle{Poly{{{0,0},{20,0},{20,9},{0,9}},{}},5.};
+    for (auto& p : rectangle.poly.outer) p=rotate_vec2(p,cos(.37),sin(.37))+Vec2{32,8};
+    auto features=make_shared<ContourFeatureSet>();
+    features->present=true;
+    features->outer=ring_features(rectangle.poly.outer);
+    rectangle.contour_features=features;
+    assert(same_fitted_form(rectangle,reflected_form(rectangle)));
+
+    rectangle.poly.outer[2].x+=1e-8;
+    features->outer=ring_features(rectangle.poly.outer);
+    assert(!same_fitted_form(rectangle,reflected_form(rectangle)));
+
+    Form board{Poly{{{0,0},{20,0},{20,10},{0,10}},
+                     {{{2,1},{2,3},{4,3},{4,1}},{{16,1},{16,3},{18,3},{18,1}}}},5.};
+    auto holes=make_shared<ContourFeatureSet>();
+    holes->present=true;
+    holes->outer=ring_features(board.poly.outer);
+    for (const auto& hole : board.poly.holes) holes->holes.push_back(ring_features(hole));
+    board.contour_features=holes;
+    assert(same_fitted_form(board,reflected_form(board)));
+    board.poly.holes[1].front().x+=1e-8;
+    holes->holes[1]=ring_features(board.poly.holes[1]);
+    assert(!same_fitted_form(board,reflected_form(board)));
+
+    Form rounded{Poly{{{0,-2},{2,0},{0,2}},{}},1.};
+    auto curves=make_shared<ContourFeatureSet>();
+    curves->present=true;
+    ContourFeature arc;
+    arc.kind=Kind::Arc;
+    arc.radius=2.;
+    arc.start_angle_deg=-90.;
+    arc.sweep_deg=180.;
+    arc.arc_start={0,-2};
+    arc.arc_end={0,2};
+    curves->outer={arc,line({0,2},{0,-2})};
+    rounded.contour_features=curves;
+    const auto mirrored=reflected_form(rounded);
+    assert(same_fitted_form(rounded,mirrored));
+    // Same fitted-poly proxy but a different continuous arc.
+    curves->outer.front().sweep_deg-=1e-8;
+    assert(!same_fitted_form(rounded,mirrored));
+}
+
 static void test_single_contact_placement() {
     auto pb=parse_problem(JsonParser(R"({
         "box":{"inner_size_mm":[30,30,10],"max_lid_mm":0},
@@ -123,5 +187,6 @@ static void test_single_contact_placement() {
 int main() {
     face_tiling::test_contact_events();
     face_tiling::test_contact_groups();
+    face_tiling::test_flip_equivalence();
     face_tiling::test_single_contact_placement();
 }

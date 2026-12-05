@@ -51,6 +51,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
 
     for (size_t fi=resume ? (*resume)[1] : 0;fi<shapes[type].size();++fi) {
         const auto& form=shapes[type][fi];
+        if (groups && form.equivalent_flip) continue;
         if (diagnostics) diagnostics->set_form(fi);
         auto typed=feature_contact_primitives(form);
         vector<ContactPrimitive> moving;
