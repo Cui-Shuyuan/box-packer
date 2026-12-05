@@ -184,6 +184,45 @@ static void test_contact_paths() {
     assert(same_pose.empty());
 }
 
+static void test_mixed_contact_envelopes() {
+    using namespace contact_paths;
+    const vector<ContactPrimitive> moving{
+        CircleContact{{0.,0.},2.},CircleContact{{3.,1.},3.},
+        LineContact{{-3.,1.},{4.,1.},{0.,-1.},-1.,0.}};
+    const vector<ContactPrimitive> fixed{
+        LineContact{{0.,-20.},{0.,20.},{1.,0.},0.,0.},
+        LineContact{{-20.,0.},{20.,0.},{0.,1.},0.,0.},
+        CircleContact{{2.,4.},4.},CircleContact{{6.,3.},3.}};
+    const Catalog catalog(moving,fixed);
+    const Window fallback{{-100.,-100.},{100.,100.}};
+    array<size_t,3> intersections{};
+    for (size_t i=0;i<catalog.curved.size();++i) for (size_t j=i+1;j<catalog.curved.size();++j) {
+        const auto a=motion_locus(catalog,catalog.curved[i]),b=motion_locus(catalog,catalog.curved[j]);
+        const auto& ra=catalog.relations[catalog.curved[i]];
+        const auto& rb=catalog.relations[catalog.curved[j]];
+        for (const double angle : {.17,.41,.72,1.4,3.1,5.8}) {
+            const Rotation turn{cos(angle),sin(angle)};
+            const auto p=contact_events::locus(ra,catalog.moving[ra.moving],catalog.fixed[ra.fixed],turn);
+            const auto q=contact_events::locus(rb,catalog.moving[rb.moving],catalog.fixed[rb.fixed],turn);
+            const auto boxes=pair_bounds(a,b,{angle-.021,angle+.039},fallback);
+            for (const auto t : solve_contact_loci(p,q)) {
+                ++intersections[static_cast<size_t>(a.circle)+static_cast<size_t>(b.circle)];
+                assert(any_of(boxes.boxes.begin(),boxes.boxes.begin()+boxes.count,[&](const Window& w) {
+                    return w.padded(margin).contains({t,t});
+                }));
+            }
+        }
+    }
+    assert(all_of(intersections.begin(),intersections.end(),[](size_t n){return n>0;}));
+
+    const Poly square{{{0,0},{4,0},{4,4},{0,4}},{}};
+    const vector<Vec2> witnesses{{2,2}};
+    const vector<Window> occupied{{{-.1,-.1},{20.1,20.1}}},no_support;
+    Reachable blocked(catalog,square,{20.,20.},witnesses,occupied,no_support,0.);
+    assert(blocked.pair_regions(0,5,{{0.,2*PI}}).empty());
+    assert(blocked.center_region(0).empty());
+}
+
 static void test_single_contact_placement() {
     auto pb=parse_problem(JsonParser(R"({
         "box":{"inner_size_mm":[30,30,10],"max_lid_mm":0},
@@ -225,5 +264,6 @@ int main() {
     face_tiling::test_contact_groups();
     face_tiling::test_flip_equivalence();
     face_tiling::test_contact_paths();
+    face_tiling::test_mixed_contact_envelopes();
     face_tiling::test_single_contact_placement();
 }

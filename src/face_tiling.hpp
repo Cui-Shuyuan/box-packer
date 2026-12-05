@@ -93,6 +93,7 @@ struct Surface : SideFace {
 using Layout = vector<Tile>;
 #include "face_contact_groups.hpp"
 #include "face_contact_paths.hpp"
+#include "face_contact_envelopes.hpp"
 struct CavityStats {
     uint64_t yaws=0, rejected_yaws=0, rejected_pairs=0, rejected_origins=0, prefix_hits=0;
     uint64_t equivalent_empty_yaws=0, visited_pairs=0, rejected_horizontal_yaws=0;
@@ -487,6 +488,7 @@ struct Model {
         contact_event_triples{0},contact_event_candidates{0};
     mutable atomic<uint64_t> contact_group_count{0},contact_group_fallbacks{0};
     mutable atomic<uint64_t> contact_paths_started{0},contact_paths_survived{0},contact_path_roots{0};
+    mutable atomic<uint64_t> mixed_paths_started{0},mixed_paths_survived{0};
     // Research fallback: if no normal two-side-contact pose exists, slide along
     // one side contact and use collision/support interval endpoints (which are
     // themselves critical-contact positions) as extra candidates.
@@ -8080,6 +8082,8 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
                 {"two_contact_paths",model.contact_paths_started.load(memory_order_relaxed)},
                 {"surviving_two_contact_paths",model.contact_paths_survived.load(memory_order_relaxed)},
                 {"path_scalar_roots",model.contact_path_roots.load(memory_order_relaxed)},
+                {"mixed_paths",model.mixed_paths_started.load(memory_order_relaxed)},
+                {"surviving_mixed_paths",model.mixed_paths_survived.load(memory_order_relaxed)},
                 {"equivalent_flip_types",move(equivalent_flip_types)}};
         }
         result["peak_active_workers"]=dfs.peak_active;

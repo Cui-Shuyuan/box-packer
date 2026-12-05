@@ -428,7 +428,53 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
             if (circle && !groups) continue;
             const auto& curved=catalog.curved;
             const size_t m=curved.size();
-            if (!circle && start[0]<=1) {
+            optional<contact_paths::Reachable> reachable;
+            if (groups && !circle && start[0]<=2)
+                reachable.emplace(catalog,form.poly,Vec2{width,depth},witnesses,blockers,
+                                  support_bounds,minimum_support);
+            if (reachable && start[0]<=1) {
+                vector<vector<size_t>> same_center(catalog.moving.size());
+                for (size_t k=0;k<m;++k) {
+                    const auto& local=catalog.moving[relations[curved[k]].moving];
+                    if (local.line) continue;
+                    for (size_t i=0;i<catalog.moving.size();++i) {
+                        const auto& source=catalog.moving[i];
+                        if (!source.line && len2(source.center-local.center)<1e-9)
+                            same_center[i].push_back(k);
+                    }
+                }
+                vector<optional<contact_paths::Window>> bounds(m);
+                const auto region=[&](size_t i) {
+                    auto& cached=bounds[i];
+                    if (!cached) cached=reachable->center_region(curved[i]);
+                    return *cached;
+                };
+                for (size_t i=start[0]==1 ? start[1] : 0;i+1<m;++i) {
+                    const size_t a=curved[i];
+                    const auto& partners=same_center[relations[a].moving];
+                    const size_t j0=start[0]==1 && i==start[1] ? start[2] : i+1;
+                    auto next=lower_bound(partners.begin(),partners.end(),j0);
+                    for (;next!=partners.end();++next) {
+                        const size_t j=*next,b=curved[j];
+                        cursor.after={slot,fi,zi,1,i,j};
+                        if (stop()) return candidates;
+                        worked=true;
+                        if (!catalog.compatible(a,b)) continue;
+                        const auto overlap=region(i).intersect(region(j));
+                        if (overlap.empty() || !reachable->center_locus_hits(a,overlap) ||
+                            !reachable->center_locus_hits(b,overlap)) continue;
+                        ++equations;
+                        contact_event_circle_pairs.fetch_add(1,memory_order_relaxed);
+                        active={&relations[a],&relations[b],nullptr};
+                        active_count=2;
+                        catalog.center_boundary_events(a,b,accept,[&](Vec2 center) {
+                            const auto enclosure=overlap.padded(contact_paths::margin);
+                            return center.x>=enclosure.lo.x && center.x<=enclosure.hi.x &&
+                                   center.y>=enclosure.lo.y && center.y<=enclosure.hi.y;
+                        });
+                    }
+                }
+            } else if (!circle && start[0]<=1) {
                 for (size_t i=start[0]==1 ? start[1] : 0;i+1<m;++i) {
                     const size_t j0=start[0]==1 && i==start[1] ? start[2] : i+1;
                     for (size_t j=j0;j<m;++j) {
@@ -458,9 +504,12 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                     return catalog.fixed[relations[id].fixed];
                 };
                 vector<Angles> domains;
-                for (const size_t id : curved)
+                vector<size_t> curved_index(n,m);
+                for (const size_t id : curved) {
+                    curved_index[id]=domains.size();
                     domains.push_back(first_contact(relations[id],moving_feature(id),fixed_feature(id),
                                                     form.poly,room));
+                }
                 const auto direct_pair=[&](size_t i,size_t j){return fixes_translation(catalog,curved[i],curved[j]);};
                 const auto solve_local_triple=[&](const Angles& domain) {
                     ++equations;
@@ -482,12 +531,16 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         intersect_loci(domain,catalog,a,b);
                         if (domain.empty()) continue;
                         if (!direct_pair(i,j)) {
-                            // Circle loci and parallel anchors keep the general
-                            // root solver. Each additional constraint must share
-                            // an allowable angle with the first two.
+                            // Construct the feasible enclosure of the first
+                            // two contacts once, independent of the third.
+                            if (j+1>=m) continue;
                             const bool shared=catalog.shares_moving_center(a,b);
-                            for (size_t k=j+1;k<m;++k) {
-                                const size_t c=curved[k];
+                            mixed_paths_started.fetch_add(1,memory_order_relaxed);
+                            const auto region=reachable->pair_regions(a,b,domain);
+                            if (region.empty()) continue;
+                            mixed_paths_survived.fetch_add(1,memory_order_relaxed);
+                            for (const auto& [c,nearby] : reachable->neighbors(region,b)) {
+                                const size_t k=curved_index[c];
                                 if (direct_pair(i,k) || direct_pair(j,k) ||
                                     (shared && catalog.shares_moving_center(a,c)) ||
                                     !catalog.compatible(a,c) || !catalog.compatible(b,c)) continue;
@@ -499,7 +552,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                                     !fixes_translation(catalog,a,b,1e-9) &&
                                     !fixes_translation(catalog,a,c,1e-9) &&
                                     !fixes_translation(catalog,b,c,1e-9)) continue;
-                                auto common=intersection(domain,domains[k]);
+                                auto common=intersection(intersection(domain,domains[k]),nearby);
                                 intersect_loci(common,catalog,a,c);
                                 intersect_loci(common,catalog,b,c);
                                 if (common.empty()) continue;
@@ -528,6 +581,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                             accept(turn,origin);
                         };
                         vector<double> nearest;
+                        optional<vector<Region>> mixed;
                         for (const auto& range : domain) {
                             nearest.push_back(range.first);
                             nearest.push_back(range.second);
@@ -546,7 +600,14 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                             active={&relations[a],&relations[b],&relations[c]};
                             active_count=3;
                             if (relations[c].kind!=Kind::arc_line) {
-                                solve_local_triple(local_domain);
+                                if (!mixed) {
+                                    mixed_paths_started.fetch_add(1,memory_order_relaxed);
+                                    mixed=reachable->pair_regions(a,b,domain);
+                                    if (!mixed->empty())
+                                        mixed_paths_survived.fetch_add(1,memory_order_relaxed);
+                                }
+                                local_domain=reachable->next(c,*mixed,local_domain);
+                                if (!local_domain.empty()) solve_local_triple(local_domain);
                                 continue;
                             }
                             finite_span(local_domain,path,moving_feature(c),fixed_feature(c));

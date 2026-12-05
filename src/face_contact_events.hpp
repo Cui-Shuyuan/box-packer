@@ -325,8 +325,8 @@ public:
         return !a.line && !b.line && len2(a.center-b.center)<1e-9;
     }
 
-    template<class Emit>
-    void center_boundary_events(size_t i,size_t j,Emit emit) const {
+    template<class Emit,class AllowCenter>
+    void center_boundary_events(size_t i,size_t j,Emit emit,AllowCenter allow_center) const {
         const array pair{&relations[i],&relations[j]};
         const auto center_locus=[&](const Relation& r) {
             const auto& f=fixed[r.fixed];
@@ -334,6 +334,7 @@ public:
                           : ContactLocus::circle(f.center,abs(r.signed_radius));
         };
         for (const Vec2 center : solve_contact_loci(center_locus(*pair[0]),center_locus(*pair[1]))) {
+            if (!allow_center(center)) continue;
             const Vec2 local_center=moving[pair[0]->moving].center;
             for (const auto* contact : pair) {
                 const auto& m=moving[contact->moving];
@@ -350,6 +351,11 @@ public:
                 }
             }
         }
+    }
+
+    template<class Emit>
+    void center_boundary_events(size_t i,size_t j,Emit emit) const {
+        center_boundary_events(i,j,emit,[](Vec2){return true;});
     }
 
     template<class Emit>
