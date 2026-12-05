@@ -4340,7 +4340,7 @@ static void print_help(){
     cout<<"cavity-packer C++20 prototype\n"
         <<"Usage: cavity-packer --input FILE --output DIR [options]\n"
         <<"  --threads N                  worker threads (default 8; use 1 for reproducible order)\n"
-        <<"  --time SECONDS               search time budget (0 disables wall time in standard --face-tiling)\n"
+        <<"  --time SECONDS               search time budget\n"
         <<"  --three-face                 exhaust rectangular layouts by three wide face contacts\n"
         <<"  --face-tiling                single-layer convex faces with contact-derived angle and XY\n"
         <<"  --beam-width N               global beam width\n"

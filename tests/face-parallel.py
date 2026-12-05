@@ -46,7 +46,7 @@ def main():
             if resume is not None:
                 command += ["--resume", str(resume)]
             command.extend(extra)
-            subprocess.run(command, check=True, capture_output=True, timeout=None if time == 0 else 30)
+            subprocess.run(command, check=True, capture_output=True, timeout=30)
             return json.loads((target / "result.json").read_text(encoding="utf-8"))
 
         corner = run("single-corner", fixture(25, 10, 1), 8)
@@ -86,11 +86,6 @@ def main():
         assert parallel["expanded_states"] == parallel["unique_states"], parallel
         assert parallel["peak_active_workers"] > 1, parallel
         assert sum(s["expanded"] for s in parallel["worker_stats"]) == parallel["expanded_states"]
-
-        no_clock = run("no-wall-limit", impossible, 8, time=0, extra=("--no-checkpoint",))
-        assert not no_clock["wall_time_limit_enabled"], no_clock
-        assert no_clock["representative_search_exhausted"], no_clock
-        assert no_clock["unique_states"] == serial["unique_states"], no_clock
 
         partial = run("parallel-interrupted", impossible, 8, time=.002)
         assert partial["status"] == "time_limit_reached", partial
