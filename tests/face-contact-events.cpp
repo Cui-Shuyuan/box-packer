@@ -243,9 +243,16 @@ static void test_single_contact_placement() {
     cursor.after[0]=model.part_priority[1];
     uint64_t equations=0;
     const auto deadline=chrono::steady_clock::now()+chrono::seconds(2);
-    const auto candidates=model.placements_from_contact_events({stand},equations,deadline,
-        nullptr,nullptr,cursor,deadline,nullptr,nullptr);
+    vector<Tile> candidates;
+    bool published_before_finish=false;
+    do {
+        auto batch=model.placements_from_contact_events({stand},equations,deadline,
+            nullptr,nullptr,cursor,deadline,nullptr,nullptr);
+        published_before_finish|=!cursor.finished && !batch.empty();
+        candidates.insert(candidates.end(),make_move_iterator(batch.begin()),make_move_iterator(batch.end()));
+    } while (!cursor.finished && chrono::steady_clock::now()<deadline);
     assert(cursor.finished);
+    assert(published_before_finish);
     const auto upper=count_if(candidates.begin(),candidates.end(),[](const Tile& tile) {
         return abs(tile.z-5.)<1e-9;
     });

@@ -235,6 +235,7 @@ struct Workspace {
     map<GroupKey,Representative> groups;
     set<Support> resolved_supports;
     map<Support,pair<GroupKey,Representative>> fallbacks;
+    set<vector<int64_t>> emitted;
 };
 
 } // namespace contact_groups

@@ -55,6 +55,45 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         erase_if(rectangles,[](const auto& box){return box.empty();});
         occupied.push_back(move(rectangles));
     }
+    const auto publish_finished=[&](auto ready) {
+        for (auto it=groups->fallbacks.begin();it!=groups->fallbacks.end();) {
+            const auto surface=it->first;
+            if (!ready(surface.first,surface.second)) {
+                ++it;
+                continue;
+            }
+            auto& [key,entry]=it->second;
+            if (!groups->resolved_supports.contains(surface)) {
+                const auto previous=groups->groups.find(key);
+                if (previous==groups->groups.end() || entry.score<previous->second.score)
+                    groups->groups.insert_or_assign(move(key),move(entry));
+            }
+            it=groups->fallbacks.erase(it);
+        }
+        vector<contact_groups::Representative> ranked;
+        for (auto it=groups->groups.begin();it!=groups->groups.end();) {
+            if (!ready(get<0>(it->first),get<1>(it->first))) {
+                ++it;
+                continue;
+            }
+            ranked.push_back(move(it->second));
+            it=groups->groups.erase(it);
+        }
+        contact_group_count.fetch_add(ranked.size(),memory_order_relaxed);
+        stable_sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.score<b.score;});
+        for (auto& entry : ranked) {
+            auto key=tile_key(entry.tile,entry.tile.poly());
+            if (!groups->emitted.insert(key).second) continue;
+            entry.tile.exact_key=make_shared<const HashedTileKey>(move(key));
+            if (get<0>(entry.score)==-1) contact_group_fallbacks.fetch_add(1,memory_order_relaxed);
+            candidates.push_back(move(entry.tile));
+            contact_event_candidates.fetch_add(1,memory_order_relaxed);
+            if (diagnostics) {
+                diagnostics->set_form(candidates.back().profile_form_index);
+                diagnostics->bump(PlacementRejectReason::CandidateAccepted);
+            }
+        }
+    };
 
     for (size_t fi=resume ? (*resume)[1] : 0;fi<shapes[type].size();++fi) {
         const auto& form=shapes[type][fi];
@@ -81,6 +120,20 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         levels.erase(unique(levels.begin(),levels.end()),levels.end());
         for (size_t zi=resume && (*resume)[1]==fi ? (*resume)[2] : 0;zi<levels.size();++zi) {
             const double z=levels[zi];
+            auto start=resume && (*resume)[1]==fi && (*resume)[2]==zi
+                ? array{(*resume)[3],(*resume)[4],(*resume)[5]} : array<size_t,3>{};
+            cursor.positioned=true;
+            cursor.after={slot,fi,zi,start[0],start[1],start[2]};
+            if (groups) {
+                // A support face can no longer acquire new representatives
+                // once the cursor has moved past all heights that touch it.
+                publish_finished([&](size_t form,size_t support) {
+                    const double bottom=support ? prior[support-1].top() : 0.;
+                    return form<fi || (form==fi && bottom+2*geometric_epsilon<z);
+                });
+                if (!candidates.empty()) return candidates;
+                if (diagnostics) diagnostics->set_form(fi);
+            }
             if ((at_floor_only[type] && z!=0.) || !height_ok(z+form.height)) continue;
             vector<contact_paths::Window> support_bounds;
             const double minimum_support=groups ? support_ratio*poly_area_abs(form.poly) : 0.;
@@ -91,10 +144,6 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         support_bounds.push_back({lower.lo,lower.hi});
                 if (support_bounds.empty()) continue;
             }
-            auto start=resume && (*resume)[1]==fi && (*resume)[2]==zi
-                ? array{(*resume)[3],(*resume)[4],(*resume)[5]} : array<size_t,3>{};
-            cursor.positioned=true;
-            cursor.after={slot,fi,zi,start[0],start[1],start[2]};
             if (stop()) return candidates;
 
             vector<ContactPrimitive> fixed;
@@ -806,27 +855,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
         }
     }
     if (groups) {
-        for (auto& [surface,fallback] : groups->fallbacks) {
-            if (groups->resolved_supports.contains(surface)) continue;
-            auto& [key,entry]=fallback;
-            const auto previous=groups->groups.find(key);
-            if (previous==groups->groups.end() || entry.score<previous->second.score)
-                groups->groups.insert_or_assign(move(key),move(entry));
-        }
-        contact_group_count.fetch_add(groups->groups.size(),memory_order_relaxed);
-        vector<contact_groups::Representative*> ranked;
-        for (auto& [key,entry] : groups->groups) ranked.push_back(&entry);
-        stable_sort(ranked.begin(),ranked.end(),[](const auto* a,const auto* b){return a->score<b->score;});
-        for (auto* entry : ranked) {
-            auto key=tile_key(entry->tile,entry->tile.poly());
-            if (!emitted.insert(key).second) continue;
-            entry->tile.exact_key=make_shared<const HashedTileKey>(move(key));
-            if (get<0>(entry->score)==-1)
-                contact_group_fallbacks.fetch_add(1,memory_order_relaxed);
-            candidates.push_back(move(entry->tile));
-            contact_event_candidates.fetch_add(1,memory_order_relaxed);
-            if (diagnostics) diagnostics->bump(PlacementRejectReason::CandidateAccepted);
-        }
+        publish_finished([](size_t,size_t){return true;});
         cursor.contact_group_workspace.reset();
     }
     cursor.finished=true;
