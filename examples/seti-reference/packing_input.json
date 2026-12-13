@@ -3,7 +3,7 @@
   "game": "SETI",
   "units": "mm",
   "input_version": "seti-standard-input-20261213",
-  "source_root": "/mnt/d/3dprint/SETI",
+  "source_root": "path/to/SETI",
   "source": {
     "dataset": "SETI",
     "current_layout": "SETI/design-v2/height-76p5/best.json",
@@ -589,7 +589,6 @@
     "probe_candidates": 6,
     "probe_shortlist": 4,
     "max_expansions": 0,
-    "max_solutions": 5,
     "max_local_states": 32,
     "sample_step_mm": 1.0,
     "contact_tol_mm": 2.0,
@@ -32263,7 +32262,7 @@
         "liuan_chong_cards": 10,
         "liuan_chong_sample_markers": 7
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\liuan-chong-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/liuan-chong-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-liuan-chong"
     },
@@ -32308,7 +32307,7 @@
         "anomaly_cards": 10,
         "anomaly_tiles": 3
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\anomaly-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/anomaly-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-anomaly"
     },
@@ -32397,7 +32396,7 @@
         "drillers_cards": 15,
         "drillers_milestone_tiles": 2
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\drillers-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/drillers-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-drillers"
     },
@@ -32442,7 +32441,7 @@
         "origin_ark_exploration_cards": 9,
         "origin_ark_alert_cards": 12
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\origin-ark-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/origin-ark-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-origin-ark"
     },
@@ -32489,7 +32488,7 @@
         "rune_reward_right": 1,
         "rune_markers": 35
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\rune-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/rune-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-rune"
     },
@@ -32579,7 +32578,7 @@
         "oumuamua_board": 1,
         "oumuamua_fossil_markers": 17
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\oumuamua-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/oumuamua-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-oumuamua"
     },
@@ -32715,7 +32714,7 @@
         "amoeba_cards": 10,
         "amoeba_organelle_markers": 5
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\amoeba-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/amoeba-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-amoeba"
     },
@@ -32761,7 +32760,7 @@
         "vision_marker": 1,
         "signal_markers": 10
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\conditional-stack-box\\conditional-stack-box-closed.stl",
+      "source_model": "design-v2/conditional-stack-box/conditional-stack-box-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "conditional"
     },
@@ -32806,7 +32805,7 @@
         "centaur_cards": 10,
         "centaur_information_tiles": 4
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\species-boxes\\parts\\centaur-closed.stl",
+      "source_model": "design-v2/species-boxes/parts/centaur-closed.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "species-centaur"
     },
@@ -32895,7 +32894,7 @@
       "declared_contents": {
         "technology_tiles": 48
       },
-      "source_model": "D:\\3dprint\\SETI\\design-v2\\public-setup\\technology-stack-box\\technology-stack-box-stored.stl",
+      "source_model": "design-v2/public-setup/technology-stack-box/technology-stack-box-stored.stl",
       "container_representation": "closed_external_solid_no_nesting",
       "original_layout_id": "technology"
     },

@@ -5,7 +5,7 @@ import argparse, json, os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SETI = Path("/mnt/d/3dprint/SETI")
+DEFAULT_SETI = Path(os.environ.get("SETI_ROOT", "SETI"))
 DEFAULT_INPUT = DEFAULT_SETI / "design-v2/thin-sleeve-trial/fit-check/paper-single-stack-players-wider/input.json"
 DEFAULT_OUT = ROOT / "examples" / "seti-reference"
 
@@ -213,7 +213,7 @@ def main() -> int:
         if part.get("versions") is not None:
             unit["versions"] = part.get("versions")
         # Preserve solver semantics and audit metadata.
-        for key in ("angles_deg", "allow_flip", "floor_only", "down_faces",
+        for key in ("angles_deg", "allow_flip", "down_faces",
                     "orientation_mode", "adjustable", "inventory_classes",
                     "representation", "representation_note", "declared_contents",
                     "declared_contents_per_box", "source_model",

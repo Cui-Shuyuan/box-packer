@@ -1,9 +1,7 @@
 // Focused regression for the centralized layout-gate environment parser.
 // The test includes the production translation unit only to obtain Json and
 // the common geometry types; no GPU or checkpoint data is required.
-#define main cavity_packer_cli_main
-#include "../src/main.cpp"
-#undef main
+#include "face_engine_harness.hpp"
 #include "face-nofit-gate-options.hpp"
 
 #include <array>

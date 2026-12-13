@@ -12,7 +12,10 @@ is added back for preview/verification outside the search.
 from __future__ import annotations
 import argparse, copy, json, os, sys
 
-DEFAULT_INPUT = "/mnt/d/3dprint/SETI/design-v2/thin-sleeve-trial/fit-check/paper-single-stack-players-wider/input.json"
+DEFAULT_INPUT = os.environ.get(
+    "SETI_INPUT",
+    "SETI/design-v2/thin-sleeve-trial/fit-check/paper-single-stack-players-wider/input.json",
+)
 
 # Search flags required by the face-tiling geometric mode.  These mirror the
 # settings that have been used for the 358x248x70 SETI experiments.

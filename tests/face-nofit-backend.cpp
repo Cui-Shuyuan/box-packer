@@ -1,8 +1,6 @@
 // Lightweight regression for the explicit no-fit backend injection point.
 // It does not depend on D3D or on the layout gate.
-#define main cavity_packer_cli_main
-#include "../src/main.cpp"
-#undef main
+#include "face_engine_harness.hpp"
 
 using namespace face_tiling;
 

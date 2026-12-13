@@ -1,19 +1,51 @@
-# Build and runtime outputs
+# Build outputs
 /.build-tmp/
 /bin/
-/runs/*
-!/runs/multiscale-fidelity-50/
-/runs/multiscale-fidelity-50/*
-!/runs/multiscale-fidelity-50/input_fidelity50_primitives15_solver.json
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.gcda
+*.gcno
 
-# Archived experiment history is intentionally kept out of git
+# Runtime outputs and local experiment data
+/runs/
 /archive/
+/start_hardest_first_console.ps1
+/checkpoint.json
+/checkpoint.bin
+/result.json
+/local_states.json
+/summary.txt
+/error.json
+/preview.scad
+/result.scad
+*.log
+*.pid
+*.tmp
+*.swp
 
-# Local caches and editor/compiler byproducts
+# Python and test caches
 __pycache__/
 *.py[cod]
-*.bak-*
-*.orig
-*~
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editor and OS metadata
 .vscode/
 .idea/
+.DS_Store
+Thumbs.db
+*~
+*.bak
+*.bak-*
+*.orig

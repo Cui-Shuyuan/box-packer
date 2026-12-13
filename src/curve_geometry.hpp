@@ -6,6 +6,8 @@
 // collision/support representation.
 #pragma once
 
+#include "core/geometry_types.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +17,8 @@
 #include <vector>
 
 namespace curve_geom {
+
+using namespace std;
 
 static constexpr double cg_pi = 3.141592653589793238462643383279502884;
 static constexpr double cg_eps = 1e-9;
@@ -302,16 +306,70 @@ inline Profile mirror_x_profile(const Profile& in) {
 // ---------------------------------------------------------------------------
 // Exact point and intersection predicates
 // ---------------------------------------------------------------------------
+// Distance from a point to a finite line segment.  Tolerance arguments in this
+// geometry kernel are millimetres, never segment-parameter fractions.
+inline Vec2 closest_point_on_segment(Vec2 p, Vec2 a, Vec2 b) {
+    const Vec2 ab = b - a;
+    const double length2 = dot2(ab, ab);
+    if (length2 <= 1e-24) return a;
+    const double t = clamp(dot2(p - a, ab) / length2, 0.0, 1.0);
+    return a + ab * t;
+}
+
+inline double point_segment_distance(Vec2 p, Vec2 a, Vec2 b) {
+    return dist2(p, closest_point_on_segment(p, a, b));
+}
+
+inline bool point_near_segment(Vec2 p, Vec2 a, Vec2 b, double tol) {
+    return point_segment_distance(p, a, b) <= tol;
+}
+
 inline bool line_intersection(Vec2 a, Vec2 b, Vec2 c, Vec2 d, Vec2* out,
                               double tol = 1e-9) {
     const Vec2 r = b - a, s = d - c;
+    const double rl = len2(r), sl = len2(s);
+    if (rl <= cg_eps && sl <= cg_eps) {
+        if (dist2(a, c) > tol) return false;
+        if (out) *out = (a + c) * 0.5;
+        return true;
+    }
+    if (rl <= cg_eps) {
+        if (!point_near_segment(a, c, d, tol)) return false;
+        if (out) *out = a;
+        return true;
+    }
+    if (sl <= cg_eps) {
+        if (!point_near_segment(c, a, b, tol)) return false;
+        if (out) *out = c;
+        return true;
+    }
     const double den = cross2(r, s);
-    if (fabs(den) <= tol) return false;
+    // Nearly parallel segments have no single crossing point.  Treat them as
+    // touching only when an endpoint of one is within the metric tolerance of
+    // the other segment (covers collinear overlap and near-collinear contact).
+    if (fabs(den) <= cg_eps * max(1.0, rl * sl)) {
+        for (Vec2 p : {a, b})
+            if (point_near_segment(p, c, d, tol)) {
+                if (out) *out = p;
+                return true;
+            }
+        for (Vec2 p : {c, d})
+            if (point_near_segment(p, a, b, tol)) {
+                if (out) *out = p;
+                return true;
+            }
+        return false;
+    }
     const Vec2 ac = c - a;
     const double t = cross2(ac, s) / den;
     const double u = cross2(ac, r) / den;
-    if (t < -tol || t > 1.0 + tol || u < -tol || u > 1.0 + tol) return false;
-    if (out) *out = a + r * t;
+    const Vec2 p = a + r * t;
+    // The infinite-line intersection is only a segment contact if it lies
+    // within the requested millimetre tolerance of both finite segments.
+    if (!point_near_segment(p, a, b, tol) ||
+        !point_near_segment(p, c, d, tol)) return false;
+    (void)u;
+    if (out) *out = p;
     return true;
 }
 
@@ -324,19 +382,26 @@ inline vector<Vec2> line_arc_intersections(Vec2 a, Vec2 b, const Edge& arc,
     const double B = 2.0 * dot2(f, d);
     const double C = dot2(f, f) - arc.radius * arc.radius;
     if (A <= 1e-24) return out;
-    double disc = B * B - 4.0 * A * C;
-    if (disc < -tol) return out;
-    disc = max(0.0, disc);
-    const double sq = sqrt(disc);
-    for (double t : {(-B - sq) / (2.0 * A), (-B + sq) / (2.0 * A)}) {
-        if (t < -tol || t > 1.0 + tol) continue;
-        const Vec2 p = a + d * t;
+    auto add_point = [&](Vec2 p) {
+        if (!point_near_segment(p, a, b, tol)) return;
         const double angle = atan2(p.y - arc.center.y, p.x - arc.center.x);
-        if (!cg_angle_on_arc(angle, arc.start_angle, arc.sweep, 1e-7)) continue;
-        bool dup = false;
-        for (Vec2 q : out) if (dist2(p, q) <= tol) { dup = true; break; }
-        if (!dup) out.push_back(p);
+        if (!cg_angle_on_arc(angle, arc.start_angle, arc.sweep, 1e-7)) return;
+        if (dist2(p, arc.center) > arc.radius + tol) return;
+        for (Vec2 q : out) if (dist2(p, q) <= max(tol, cg_eps)) return;
+        out.push_back(p);
+    };
+    double disc = B * B - 4.0 * A * C;
+    if (disc < 0.0) {
+        // Near-tangent line: report the closest point when it is within the
+        // metric tolerance of both the segment and the circle.
+        const double t = -B / (2.0 * A);
+        const Vec2 closest = a + d * t;
+        if (dist2(closest, arc.center) <= arc.radius + tol) add_point(closest);
+        return out;
     }
+    const double sq = sqrt(disc);
+    for (double t : {(-B - sq) / (2.0 * A), (-B + sq) / (2.0 * A)})
+        add_point(a + d * t);
     return out;
 }
 

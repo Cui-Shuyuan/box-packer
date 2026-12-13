@@ -1,4 +1,7 @@
 {
+  "schema": "cavity-packer-packing-input/v1",
+  "game": "small-demo",
+  "units": "mm",
   "input_version": "small-demo-v1",
   "box": {
     "inner_size_mm": [
@@ -15,7 +18,6 @@
     "max_candidates_per_state": 256,
     "probe_candidates": 48,
     "max_expansions": 0,
-    "max_solutions": 3,
     "max_local_states": 16,
     "sample_step_mm": 1.0,
     "contact_tol_mm": 0.05,
@@ -45,7 +47,11 @@
       "angles_deg": [
         0,
         90
-      ]
+      ],
+      "role": "board",
+      "simplify": {
+        "mode": "box"
+      }
     },
     {
       "id": "fixed-box-a",
@@ -64,7 +70,11 @@
       "angles_deg": [
         0,
         90
-      ]
+      ],
+      "role": "container",
+      "simplify": {
+        "mode": "box"
+      }
     },
     {
       "id": "adjustable-container",
@@ -111,7 +121,11 @@
       "angles_deg": [
         0,
         90
-      ]
+      ],
+      "role": "adjustable_container",
+      "simplify": {
+        "mode": "box"
+      }
     }
   ]
 }

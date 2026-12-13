@@ -1,4 +1,7 @@
 {
+  "schema": "cavity-packer-packing-input/v1",
+  "game": "Dune: Imperium",
+  "units": "mm",
   "input_version": "dune-imperium-final-envelope-v1",
   "source": {
     "box": "Dune-Imperium/constraints.json",
@@ -14,15 +17,16 @@
     "max_lid_mm": 10
   },
   "search": {
-    "threads": 1,
-    "time_budget_sec": 45,
+    "threads": 8,
+    "time_budget_sec": 60,
     "min_face_overlap_ratio": 0.5,
     "allow_layers": true,
     "contact_tol_mm": 2,
     "min_contact_faces": 2,
     "min_down_face_area_mm2": 100,
     "strict_lid_limit": true,
-    "first_solution_only": true
+    "beam_width": 24,
+    "max_candidates_per_state": 24
   },
   "parts": [
     {
@@ -36,6 +40,10 @@
           254,
           2
         ]
+      },
+      "role": "board",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -49,6 +57,10 @@
           77,
           21
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -62,6 +74,10 @@
           97,
           31
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -75,6 +91,10 @@
           180.3323211669922,
           54.9609375
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -88,6 +108,10 @@
           82.3378601,
           46.74621756054176
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -101,6 +125,10 @@
           186,
           2
         ]
+      },
+      "role": "board",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -114,6 +142,10 @@
           184,
           5
         ]
+      },
+      "role": "board",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -127,6 +159,10 @@
           40,
           22
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -140,6 +176,10 @@
           154,
           15
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -153,6 +193,10 @@
           254,
           10
         ]
+      },
+      "role": "board",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -166,6 +210,10 @@
           154,
           14
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -179,6 +227,10 @@
           68,
           40
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -192,6 +244,10 @@
           84,
           2
         ]
+      },
+      "role": "board",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -205,6 +261,10 @@
           97,
           23
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -218,6 +278,10 @@
           184,
           54
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -231,6 +295,10 @@
           293,
           3
         ]
+      },
+      "role": "board",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -244,6 +312,10 @@
           97,
           15
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -257,6 +329,10 @@
           72,
           50
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -270,6 +346,10 @@
           97,
           21
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     },
     {
@@ -283,6 +363,10 @@
           97,
           15
         ]
+      },
+      "role": "container",
+      "simplify": {
+        "mode": "box"
       }
     }
   ]

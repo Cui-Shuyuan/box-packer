@@ -956,7 +956,7 @@ static void verify_pair_q_box_fixtures() {
 // Thin adapter around the formal localization/cache module.  The gate owns
 // only debug-log formatting, GateStats mapping, and the regression fixture; all
 // key construction, equality, LRU management, and localization logic lives in
-// src/face_localization.hpp.
+// src/face/face_localization.hpp.
 static void log_cavity_geometry_digest(
         const GateContext& context,uint64_t sequence_hash,uint64_t sorted_hash,
         size_t solids,size_t moving) {

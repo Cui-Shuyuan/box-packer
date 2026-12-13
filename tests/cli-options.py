@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Regression checks for retired CLI entry points and aliases."""
+import argparse
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RETIRED = [
+    "--use-contour-features",
+    "--three-face",
+    "--preprocess",
+    "--selftest",
+    "--gpu-validation",
+    "--gpu-golden-test",
+    "--probe-seed",
+    "--backtrack-seed",
+    "--hardest-first",
+    "--convert-checkpoint",
+    "--local-rect-cover",
+    "--cavity-constraints",
+    "--largest-remaining-cavity-prune",
+    "--largest-remaining-cavity-shape-prune",
+    "--largest-remaining-cavity-exact-prune",
+    "--box-aabb-lookahead-prune",
+    "--candidate-reuse-probe",
+    "--contour-anchor-min-length",
+    "--contour-arc-min-length",
+    "--contour-arc-min-radius",
+    "--no-contour-circle-contacts",
+    "--defer-type",
+    "--ignore-type",
+    "--sample-step",
+    "--contact-tol",
+    "--collision-eps",
+    "--point-distinct-eps",
+    "--max-solutions",
+    # Research-only launch switches retired from the public CLI.  Engine
+    # selection is driven by the canonical input's search features instead.
+    "--face-tiling",
+    "--contact-events",
+    "--contact-groups",
+    "--improve-after-solution",
+    "--layout-seed",
+    "--seed-layout",
+    "--initial-layout",
+    "--start-layout",
+    "--verify-layout",
+    "--reuse-adjusted-checkpoint",
+]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", nargs="?", type=Path,
+                        default=ROOT / "bin" / "cavity-packer")
+    binary = parser.parse_args().binary.resolve()
+    help_text = subprocess.run([str(binary), "--help"], check=True,
+                               capture_output=True, text=True, timeout=10).stdout
+    for visible in ("--checkpoint-every-sec", "--debug-profile"):
+        assert visible in help_text, (visible, help_text)
+    for flag in RETIRED:
+        assert flag not in help_text, (flag, help_text)
+        completed = subprocess.run([str(binary), flag], capture_output=True,
+                                   text=True, timeout=10)
+        assert completed.returncode == 2, (flag, completed.returncode, completed.stderr)
+        assert "unknown argument" in completed.stderr, (flag, completed.stderr)
+    numeric_seed = subprocess.run(
+        [str(binary), "--seed", "not-a-number"], capture_output=True,
+        text=True, timeout=10)
+    assert numeric_seed.returncode == 2, numeric_seed
+    assert "bad numeric value for --seed" in numeric_seed.stderr, numeric_seed.stderr
+
+    scratch = ROOT / ".build-tmp"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        tmp = Path(tmp)
+
+        def invoke(name, payload, extra=()):
+            source = tmp / (name + ".json")
+            output = tmp / (name + "-output")
+            source.write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.run(
+                [str(binary), "--input", str(source), "--output", str(output), *extra],
+                capture_output=True, text=True, timeout=10), output
+
+        def assert_rejected(name, payload, expected, exit_code, prefix):
+            completed, output = invoke(name, payload)
+            assert completed.returncode == exit_code, (name, completed.returncode, completed.stderr)
+            assert expected in completed.stderr, (name, completed.stderr)
+            error = json.loads((output / "error.json").read_text(encoding="utf-8"))
+            assert error["exit_code"] == exit_code, (name, error)
+            assert error["message"].startswith(prefix), (name, error)
+
+        def assert_invalid(name, payload, expected):
+            assert_rejected(name, payload, expected, 2, "INVALID:")
+
+        part = {
+            "id": "p",
+            "role": "board",
+            "quantity": 1,
+            "phase": "public_board",
+            "simplify": {"mode": "box"},
+            "geometry": {"type": "box", "size_mm": [10, 10, 10]},
+        }
+        box = {"inner_size_mm": [100, 100, 40]}
+        canonical = {
+            "schema": "cavity-packer-packing-input/v1",
+            "game": "validation-test",
+            "units": "mm",
+            "box": box,
+            "parts": [part],
+        }
+
+        completed, output = invoke("negative-lid", {
+            **canonical,
+            "box": {"inner_size_mm": [100, 100, 40], "max_lid_mm": -1},
+        })
+        assert completed.returncode == 2, (completed.returncode, completed.stderr)
+        assert "INVALID: max_lid_mm must be finite and nonnegative" in completed.stderr, completed.stderr
+        error = json.loads((output / "error.json").read_text(encoding="utf-8"))
+        assert error["exit_code"] == 2, error
+        assert error["message"].startswith("INVALID: max_lid_mm"), error
+
+        assert_invalid("empty-parts", {**canonical, "parts": []},
+                       "INVALID: parts must contain at least one part")
+        assert_invalid("wrong-schema", {**canonical, "schema": "some-other-packing-input/v1"},
+                       "INVALID: unsupported input schema")
+        assert_invalid("wrong-units", {**canonical, "units": "inch"},
+                       "INVALID: units must be 'mm'")
+        missing_role = json.loads(json.dumps(canonical))
+        del missing_role["parts"][0]["role"]
+        assert_invalid("canonical-missing-role", missing_role,
+                       "INVALID: part 'p' has invalid or missing role")
+
+        missing_simplify = json.loads(json.dumps(canonical))
+        del missing_simplify["parts"][0]["simplify"]
+        assert_invalid("canonical-missing-simplify", missing_simplify,
+                       "INVALID: part 'p' must have a simplify object")
+
+        fractional_quantity = json.loads(json.dumps(canonical))
+        fractional_quantity["parts"][0]["quantity"] = 1.5
+        assert_invalid("canonical-fractional-quantity", fractional_quantity,
+                       "INVALID: part 'p' quantity must be a positive integer")
+
+        removed_solution_cap = json.loads(json.dumps(canonical))
+        removed_solution_cap["search"] = {"max_solutions": 5}
+        assert_rejected("removed-solution-cap", removed_solution_cap,
+                        "UNSUPPORTED: search option 'max_solutions'", 3, "UNSUPPORTED:")
+
+        malformed_search = [
+            ("search-threads-type", {"threads": "many"}, "INVALID: search.threads"),
+            ("search-beam-width-type", {"beam_width": "wide"}, "INVALID: search.beam_width"),
+            ("search-beam-width-range", {"beam_width": 0}, "INVALID: search.beam_width"),
+            ("search-seed-negative", {"seed": -3}, "INVALID: search.seed"),
+            ("search-produce-scad-type", {"produce_scad": "yes"}, "INVALID: search.produce_scad"),
+            ("search-retry-scale-range", {"retry_scale": 1.0}, "INVALID: search.retry_scale"),
+            ("search-angles-type", {"angles_deg": "90,180"}, "INVALID: search.angles_deg"),
+            ("search-priority-types-type", {"priority_types": "p"}, "INVALID: search.priority_types"),
+            ("search-min-contact-faces-type", {"min_contact_faces": "bad"}, "INVALID: search.min_contact_faces"),
+            ("search-floor-only-misplaced", {"floor_only": True}, "INVALID: search.floor_only"),
+        ]
+        for name, search, expected in malformed_search:
+            bad_search = json.loads(json.dumps(canonical))
+            bad_search["search"] = search
+            assert_invalid(name, bad_search, expected)
+
+        bad_part_fields = [
+            ("part-allow-flip-type", {"allow_flip": "yes"}, "INVALID: part 'p' allow_flip"),
+            ("part-angles-type", {"angles_deg": "90,180"}, "INVALID: part 'p' angles_deg"),
+            ("part-floor-only-type", {"floor_only": "yes"}, "INVALID: part 'p' floor_only"),
+            ("part-down-faces-value", {"down_faces": "top"}, "INVALID: part 'p' down_faces"),
+        ]
+        for name, fields, expected in bad_part_fields:
+            bad_part = json.loads(json.dumps(canonical))
+            bad_part["parts"][0].update(fields)
+            assert_invalid(name, bad_part, expected)
+
+        completed, output = invoke("canonical-valid", canonical,
+                                   ("--no-checkpoint", "--no-scad", "--time", "1"))
+        assert completed.returncode == 0, (completed.returncode, completed.stderr)
+        assert (output / "result.json").is_file(), output
+
+        legacy = {
+            "box": box,
+            "search": {"threads": 1, "time_budget_sec": 1},
+            "parts": [{
+                "id": "legacy-p",
+                "quantity": 1,
+                "phase": "public_board",
+                "geometry": {"type": "box", "size_mm": [10, 10, 10]},
+            }],
+        }
+        completed, output = invoke("legacy-valid", legacy,
+                                   ("--no-checkpoint", "--no-scad", "--time", "1"))
+        assert completed.returncode == 0, (completed.returncode, completed.stderr)
+        assert (output / "result.json").is_file(), output
+
+    print("retired startup options rejected; --seed is numeric-only; strict search/canonical/legacy input validation passed")
+
+
+if __name__ == "__main__":
+    main()

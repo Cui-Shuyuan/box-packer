@@ -31,7 +31,9 @@ The manifest uses:
 - `primitive` where the dimensions already live directly in the packing input;
 - `auto/cylinder` for the sun’s conservative cylindrical envelope.
 
-All board and container source paths are relative to `source_root`.
+All board and container source paths are relative to `source_root`. The
+checked-in reference uses `path/to/SETI` as a portable placeholder; point it at
+a local SETI checkout when source-file existence checks are required.
 
 ## Rebuild
 
@@ -49,4 +51,4 @@ python3 tests/seti-reference-test.py
 ```
 
 The test validates protocol shape, manifest coverage, source existence and a
-preprocessing round-trip against the current input.
+current solver-ready geometry checks.

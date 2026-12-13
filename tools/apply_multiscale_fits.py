@@ -70,7 +70,6 @@ def main() -> int:
 
     if args.enable_search:
         search = source.setdefault("search", {})
-        search["use_contour_features"] = True
         # The fitter already selected major primitives.  Do not re-apply the
         # old 5mm/2mm filters inside Model::feature_anchor_faces().
         search["contour_anchor_min_length_mm"] = 0.0

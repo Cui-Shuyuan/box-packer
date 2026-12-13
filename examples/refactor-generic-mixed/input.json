@@ -1,12 +1,18 @@
 {
   "input_version": "generic-mixed-20261207",
-  "box": {"inner_size_mm": [50, 40, 24], "max_lid_mm": 10},
+  "box": {
+    "inner_size_mm": [
+      50,
+      40,
+      24
+    ],
+    "max_lid_mm": 10
+  },
   "search": {
     "threads": 1,
     "time_budget_sec": 20,
     "allow_layers": true,
     "min_contact_faces": 3,
-    "first_solution_only": true,
     "max_anchor_faces_per_part": 6,
     "geometric_packing": true,
     "nominal_three_contacts": true,
@@ -18,7 +24,10 @@
     "contour_anchor_min_length_mm": 0,
     "contour_arc_candidate_min_length_mm": 0,
     "contour_arc_candidate_min_radius_mm": 0,
-    "priority_types": ["storage-crate", "triangular-tray"]
+    "priority_types": [
+      "storage-crate",
+      "triangular-tray"
+    ]
   },
   "parts": [
     {
@@ -26,7 +35,14 @@
       "name": "generic storage crate",
       "phase": "fixed_box",
       "quantity": 1,
-      "geometry": {"type": "box", "size_mm": [18, 14, 10]}
+      "geometry": {
+        "type": "box",
+        "size_mm": [
+          18,
+          14,
+          10
+        ]
+      }
     },
     {
       "id": "triangular-tray",
@@ -36,19 +52,67 @@
       "geometry": {
         "type": "polygon_extrusion",
         "height_mm": 4.5,
-        "outer": [[0, 0], [20, 0], [0, 12]],
+        "outer": [
+          [
+            0,
+            0
+          ],
+          [
+            20,
+            0
+          ],
+          [
+            0,
+            12
+          ]
+        ],
         "holes": [],
         "contour_features": {
           "schema": "generic-contour-features/v1",
           "tolerance_mm": 0.2,
-          "rings": [{
-            "ring": "outer",
-            "features": [
-              {"type": "line", "p0": [0, 0], "p1": [20, 0], "max_error_mm": 0.1},
-              {"type": "line", "p0": [20, 0], "p1": [0, 12], "max_error_mm": 0.1},
-              {"type": "line", "p0": [0, 12], "p1": [0, 0], "max_error_mm": 0.1}
-            ]
-          }]
+          "rings": [
+            {
+              "ring": "outer",
+              "features": [
+                {
+                  "type": "line",
+                  "p0": [
+                    0,
+                    0
+                  ],
+                  "p1": [
+                    20,
+                    0
+                  ],
+                  "max_error_mm": 0.1
+                },
+                {
+                  "type": "line",
+                  "p0": [
+                    20,
+                    0
+                  ],
+                  "p1": [
+                    0,
+                    12
+                  ],
+                  "max_error_mm": 0.1
+                },
+                {
+                  "type": "line",
+                  "p0": [
+                    0,
+                    12
+                  ],
+                  "p1": [
+                    0,
+                    0
+                  ],
+                  "max_error_mm": 0.1
+                }
+              ]
+            }
+          ]
         }
       }
     },
@@ -57,7 +121,14 @@
       "name": "generic small token box",
       "phase": "fixed_box",
       "quantity": 2,
-      "geometry": {"type": "box", "size_mm": [8, 8, 8]}
+      "geometry": {
+        "type": "box",
+        "size_mm": [
+          8,
+          8,
+          8
+        ]
+      }
     }
   ]
 }

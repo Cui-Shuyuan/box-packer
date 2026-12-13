@@ -1,6 +1,4 @@
-#define main cavity_packer_cli_main
-#include "../src/main.cpp"
-#undef main
+#include "face_engine_harness.hpp"
 using namespace face_tiling;
 using namespace face_tiling::cavity_nofit;
 

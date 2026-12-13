@@ -1,4 +1,4 @@
-// polynomial_fit is included by src/face_tiling.hpp through src/face_polynomial.hpp.
+// polynomial_fit is included by src/face_tiling.cpp through src/face/face_polynomial.hpp.
 static int benchmark_polynomials(const Compute& gpu,const Model& model,double tolerance,unsigned ceiling) {
     using namespace polynomial_fit;
     using Record=array<uint64_t,8>;

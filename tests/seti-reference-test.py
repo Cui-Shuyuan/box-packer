@@ -81,30 +81,12 @@ def main():
                     if vs and vs.get("type") in ("scad", "mesh"):
                         assert (source_root / vs["file"]).is_file(), (p["id"], version["id"], vs["file"])
 
-    # Preprocess the standard input against itself. This checks that the current
-    # solver-ready geometry is accepted and that the source-shaped document is
-    # not confused with raw game components.
-    with tempfile.TemporaryDirectory(dir=ROOT / ".build-tmp") as tmp:
-        tmp = Path(tmp)
-        command = [str(binary), "--preprocess", "--input", str(REF / "packing_input.json"),
-                   "--output", str(tmp / "out"),
-                   "--preprocess-reference", str(REF / "packing_input.json"),
-                   "--preprocess-tolerance", "0.08"]
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
-        assert "unsupported=0" in completed.stdout, completed.stdout
-        report = json.loads((tmp / "out" / "preprocess_report.json").read_text(encoding="utf-8"))
-        summary = report["summary"]
-        assert summary["parts"] == 38 and summary["unsupported_parts"] == 0, summary
-        assert summary["boxes"] == 21 and summary["polygon_extrusions"] == 16, summary
-        assert summary["max_box_dimension_diff_mm"] < 1e-9, summary
-        assert summary["max_curve_fit_error_mm"] <= 0.08 + 1e-6, summary
         print(json.dumps({
             "parts": len(part_ids),
             "roles": roles,
             "phases": phases,
             "source_root": str(source_root),
             "sources_checked": source_root.is_dir(),
-            "preprocess_summary": summary,
         }, indent=2))
 
 

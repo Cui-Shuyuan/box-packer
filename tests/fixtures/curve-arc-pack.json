@@ -15,7 +15,6 @@
     "min_contact_faces": 3,
     "first_solution_only": true,
     "contact_tol_mm": 2,
-    "use_contour_features": true,
     "geometric_packing": true,
     "nominal_three_contacts": true,
     "batch_by_part": true,

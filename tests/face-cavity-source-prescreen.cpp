@@ -1,8 +1,6 @@
 // Regression for the opt-in conservative source-solid pre-screen used before
 // obstacle support-line generation in the production exact cavity proof.
-#define main cavity_packer_cli_main
-#include "../src/main.cpp"
-#undef main
+#include "face_engine_harness.hpp"
 
 using namespace face_tiling;
 using namespace face_tiling::cavity_nofit;
@@ -79,18 +77,6 @@ struct CaptureBackend : Backend {
     }
 };
 
-static void test_cli_default_and_opt_in() {
-    CliOptions defaults;
-    check(!defaults.cavity_source_prescreen,
-          "source pre-screen CLI switch is not default-off");
-    std::vector<std::string> words{"cavity-packer.exe","--cavity-source-prescreen"};
-    std::vector<char*> argv;
-    for (auto& word : words) argv.push_back(word.data());
-    const auto parsed=parse_cli(static_cast<int>(argv.size()),argv.data());
-    check(parsed.cavity_source_prescreen,
-          "explicit --cavity-source-prescreen was not parsed");
-    cout<<"PASS: --cavity-source-prescreen is explicit opt-in and default-off\n";
-}
 
 static void test_disabled_and_semantics() {
     const auto no_deadline=chrono::steady_clock::time_point::max();
@@ -322,7 +308,6 @@ static void test_fallback_and_unresolved_safety() {
 }
 
 int main() try {
-    test_cli_default_and_opt_in();
     test_disabled_and_semantics();
     test_keep_mask_and_wall_preservation();
     test_fallback_and_unresolved_safety();

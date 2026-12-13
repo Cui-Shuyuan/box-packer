@@ -4,9 +4,10 @@
 // are read.  The parsed GateOptions object is owned by layout_gate() and is
 // passed explicitly into the backend and the arrangement verification path.
 //
-// The header deliberately uses the small Json DOM defined by src/main.cpp.
-// It is included by gate translation units after main.cpp and by the focused
-// GateOptions regression test, so no second JSON implementation is needed.
+// The header deliberately uses the shared Json DOM from
+// src/core/json.hpp. It is included by gate translation units and by the
+// focused GateOptions regression test, so no second JSON implementation is
+// needed.
 #pragma once
 
 #include <cstdlib>
@@ -15,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-#include "../src/face_localization.hpp"
+#include "../src/face/face_localization.hpp"
 
 namespace nofit_bench {
 

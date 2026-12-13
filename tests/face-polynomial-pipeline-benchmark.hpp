@@ -21,24 +21,9 @@ static SearchCapture capture_search(const Model& model,const string& checkpoint)
     }
     const auto prior_unique=state.discovered.size();
     auto score=[&](const Tile& tile) {
-        double sum=0;
-        int sides=0;
-        if (model.square.side>0 && model.square.members[tile.type]) {
-            for (const auto& face : build_side_faces(tile.poly())) {
-                Vec2 a=face.a-model.square.origin,b=face.b-model.square.origin;
-                auto at_wall=[&](double u,double v) {
-                    return abs(u-v)<geometric_epsilon &&
-                           (abs(u)<geometric_epsilon || abs(u-model.square.side)<geometric_epsilon);
-                };
-                if (at_wall(a.x,b.x) || at_wall(a.y,b.y)) {
-                    ++sides;
-                    sum+=len2(a-b);
-                }
-            }
-        }
         const bool near=tile.third_gap && *tile.third_gap<=model.contact_tol+geometric_epsilon;
         const double gap=near ? 0 : tile.third_gap.value_or(0);
-        return tuple{near,-gap,tile.preferred_side_contacts,sides,sum,-tile.z,
+        return tuple{near,-gap,tile.preferred_side_contacts,-tile.z,
                      poly_area_abs(tile.poly()),tile.side_overlap_score};
     };
     capture.started=Clock::now();

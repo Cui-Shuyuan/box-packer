@@ -1,8 +1,6 @@
 #include <cassert>
 
-#define main packer_cli_main
-#include "../src/main.cpp"
-#undef main
+#include "face_engine_harness.hpp"
 
 namespace face_tiling {
 static void test_contact_events() {

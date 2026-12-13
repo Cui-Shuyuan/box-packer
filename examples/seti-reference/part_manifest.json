@@ -2,9 +2,9 @@
   "schema": "cavity-packer-part-manifest/v1",
   "game": "SETI",
   "units": "mm",
-  "source_root": "/mnt/d/3dprint/SETI",
+  "source_root": "path/to/SETI",
   "description": "One entry per packing unit: containers, boards, loose components and fixed flat components.",
-  "source_input": "/mnt/d/3dprint/SETI/design-v2/thin-sleeve-trial/fit-check/paper-single-stack-players-wider/input.json",
+  "source_input": "design-v2/thin-sleeve-trial/fit-check/paper-single-stack-players-wider/input.json",
   "parts": [
     {
       "id": "dual-layer-player-boards",

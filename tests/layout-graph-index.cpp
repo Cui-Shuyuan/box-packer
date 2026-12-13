@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include "../src/single_step_layout_index.hpp"
+#include "../src/face/single_step_layout_index.hpp"
 
 struct TestPart {
     int type;

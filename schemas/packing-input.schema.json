@@ -3,27 +3,182 @@
   "$id": "https://example.local/cavity-packer/packing-input.schema.json",
   "title": "Cavity Packer standard packing input",
   "type": "object",
-  "required": ["schema", "game", "units", "box", "parts"],
+  "required": [
+    "schema",
+    "game",
+    "units",
+    "box",
+    "parts"
+  ],
   "properties": {
-    "schema": {"const": "cavity-packer-packing-input/v1"},
-    "game": {"type": "string"},
-    "units": {"const": "mm"},
-    "input_version": {"type": "string"},
-    "source_root": {"type": "string"},
-    "manifest": {"type": "string"},
+    "schema": {
+      "const": "cavity-packer-packing-input/v1"
+    },
+    "game": {
+      "type": "string"
+    },
+    "units": {
+      "const": "mm"
+    },
+    "input_version": {
+      "type": "string"
+    },
+    "source_root": {
+      "type": "string"
+    },
+    "manifest": {
+      "type": "string"
+    },
     "box": {
       "type": "object",
-      "required": ["inner_size_mm"],
+      "required": [
+        "inner_size_mm"
+      ],
       "properties": {
-        "inner_size_mm": {"$ref": "#/$defs/size3"},
-        "max_lid_mm": {"type": "number", "minimum": 0}
+        "inner_size_mm": {
+          "$ref": "#/$defs/size3"
+        },
+        "max_lid_mm": {
+          "type": "number",
+          "minimum": 0
+        }
       },
       "additionalProperties": true
     },
-    "search": {"type": "object", "additionalProperties": true},
+    "search": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "threads": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "time_budget_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "beam_width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_candidates_per_state": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "probe_candidates": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "probe_shortlist": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "probe_attempt_budget": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expansion_attempt_budget": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "multi_type_branch": {
+          "type": "boolean"
+        },
+        "max_type_branches": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_expansions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_local_states": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sample_step_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "contact_tol_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "collision_eps_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "point_distinct_eps_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "memory_budget_mb": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "checkpoint_every_layers": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_states_per_height_bucket": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "produce_scad": {
+          "type": "boolean"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retry_on_exhaustion": {
+          "type": "boolean"
+        },
+        "retry_restart_from_root": {
+          "type": "boolean"
+        },
+        "retry_limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retry_scale": {
+          "type": "number",
+          "exclusiveMinimum": 1
+        },
+        "angle_step_deg": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 360
+        },
+        "angles_deg": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "orientation_mode": {
+          "enum": [
+            "top_bottom",
+            "top_bottom_down"
+          ]
+        },
+        "allow_flip": {
+          "type": "boolean"
+        },
+        "down_faces": {
+          "const": "all"
+        },
+        "min_down_face_area_mm2": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
     "parts": {
       "type": "array",
-      "items": {"$ref": "#/$defs/part"},
+      "items": {
+        "$ref": "#/$defs/part"
+      },
       "minItems": 1
     }
   },
@@ -33,93 +188,269 @@
       "type": "array",
       "minItems": 3,
       "maxItems": 3,
-      "items": {"type": "number", "exclusiveMinimum": 0}
+      "items": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
     },
     "point2": {
       "type": "array",
       "minItems": 2,
       "maxItems": 2,
-      "items": {"type": "number"}
+      "items": {
+        "type": "number"
+      }
     },
     "source": {
       "type": "object",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "properties": {
-        "type": {"enum": ["scad", "mesh", "primitive", "generated"]},
-        "file": {"type": "string"},
-        "module": {"type": "string"},
-        "view": {"type": "string"},
-        "extract": {
-          "enum": ["box", "outline", "closed_envelope", "outer_envelope", "mesh", "primitive"]
+        "type": {
+          "enum": [
+            "scad",
+            "mesh",
+            "primitive",
+            "generated"
+          ]
         },
-        "height_mm": {"type": "number", "exclusiveMinimum": 0}
+        "file": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        },
+        "view": {
+          "type": "string"
+        },
+        "extract": {
+          "enum": [
+            "box",
+            "outline",
+            "closed_envelope",
+            "outer_envelope",
+            "mesh",
+            "primitive"
+          ]
+        },
+        "height_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
       },
       "additionalProperties": true
     },
     "simplify": {
       "type": "object",
-      "required": ["mode"],
+      "required": [
+        "mode"
+      ],
       "properties": {
-        "mode": {"enum": ["box", "outline", "auto", "aabb", "obb", "cylinder", "primitive"]},
-        "preferred_envelope": {"enum": ["box", "cylinder", "outline", "auto"]},
-        "tolerance_mm": {"type": "number", "minimum": 0},
-        "box_fill_ratio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-        "feature_filter": {"type": "object", "additionalProperties": true}
+        "mode": {
+          "enum": [
+            "box",
+            "outline",
+            "auto",
+            "aabb",
+            "obb",
+            "cylinder",
+            "primitive"
+          ]
+        },
+        "preferred_envelope": {
+          "enum": [
+            "box",
+            "cylinder",
+            "outline",
+            "auto"
+          ]
+        },
+        "tolerance_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "box_fill_ratio": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "feature_filter": {
+          "type": "object",
+          "additionalProperties": true
+        }
       },
       "additionalProperties": true
     },
     "boxGeometry": {
       "type": "object",
-      "required": ["type", "size_mm"],
+      "required": [
+        "type",
+        "size_mm"
+      ],
       "properties": {
-        "type": {"const": "box"},
-        "size_mm": {"$ref": "#/$defs/size3"}
+        "type": {
+          "const": "box"
+        },
+        "size_mm": {
+          "$ref": "#/$defs/size3"
+        }
       },
       "additionalProperties": true
     },
     "polygonGeometry": {
       "type": "object",
-      "required": ["type", "height_mm", "outer"],
+      "required": [
+        "type",
+        "height_mm",
+        "outer"
+      ],
       "properties": {
-        "type": {"const": "polygon_extrusion"},
-        "height_mm": {"type": "number", "exclusiveMinimum": 0},
-        "outer": {"type": "array", "items": {"$ref": "#/$defs/point2"}, "minItems": 3},
-        "holes": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/point2"}}},
-        "contour_features": {"type": "object", "additionalProperties": true}
+        "type": {
+          "const": "polygon_extrusion"
+        },
+        "height_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "outer": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point2"
+          },
+          "minItems": 3
+        },
+        "holes": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/point2"
+            }
+          }
+        },
+        "contour_features": {
+          "type": "object",
+          "additionalProperties": true
+        }
       },
       "additionalProperties": true
     },
     "version": {
       "type": "object",
-      "required": ["id", "geometry"],
+      "required": [
+        "id",
+        "geometry"
+      ],
       "properties": {
-        "id": {"type": "string"},
-        "geometry": {"oneOf": [{"$ref": "#/$defs/boxGeometry"}, {"$ref": "#/$defs/polygonGeometry"}]},
-        "source": {"$ref": "#/$defs/source"},
-        "simplify": {"$ref": "#/$defs/simplify"},
-        "declared_inner_size_mm": {"$ref": "#/$defs/size3"},
-        "declared_capacity_ml": {"type": "number", "minimum": 0}
+        "id": {
+          "type": "string"
+        },
+        "geometry": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/boxGeometry"
+            },
+            {
+              "$ref": "#/$defs/polygonGeometry"
+            }
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "simplify": {
+          "$ref": "#/$defs/simplify"
+        },
+        "declared_inner_size_mm": {
+          "$ref": "#/$defs/size3"
+        },
+        "declared_capacity_ml": {
+          "type": "number",
+          "minimum": 0
+        }
       },
       "additionalProperties": true
     },
     "part": {
       "type": "object",
-      "required": ["id", "role", "quantity", "phase", "simplify"],
+      "required": [
+        "id",
+        "role",
+        "quantity",
+        "phase",
+        "simplify"
+      ],
       "properties": {
-        "id": {"type": "string", "minLength": 1},
-        "name": {"type": "string"},
-        "role": {"enum": ["container", "adjustable_container", "board", "loose_component", "flat_component", "fixed_group", "spacer"]},
-        "quantity": {"type": "integer", "minimum": 1},
-        "phase": {"enum": ["public_board", "fixed_box", "adjustable_box"]},
-        "group": {"type": "string"},
-        "source": {"$ref": "#/$defs/source"},
-        "simplify": {"$ref": "#/$defs/simplify"},
-        "geometry": {"oneOf": [{"$ref": "#/$defs/boxGeometry"}, {"$ref": "#/$defs/polygonGeometry"}]},
-        "versions": {"type": "array", "items": {"$ref": "#/$defs/version"}},
-        "angles_deg": {"type": "array", "items": {"type": "number"}},
-        "allow_flip": {"type": "boolean"},
-        "floor_only": {"type": "boolean"},
-        "adjustable": {"type": "object"}
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "container",
+            "adjustable_container",
+            "board",
+            "loose_component",
+            "flat_component",
+            "fixed_group",
+            "spacer"
+          ]
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "phase": {
+          "enum": [
+            "public_board",
+            "fixed_box",
+            "adjustable_box"
+          ]
+        },
+        "group": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "simplify": {
+          "$ref": "#/$defs/simplify"
+        },
+        "geometry": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/boxGeometry"
+            },
+            {
+              "$ref": "#/$defs/polygonGeometry"
+            }
+          ]
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/version"
+          }
+        },
+        "angles_deg": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "allow_flip": {
+          "type": "boolean"
+        },
+        "adjustable": {
+          "type": "object"
+        },
+        "floor_only": {
+          "type": "boolean"
+        }
       },
       "additionalProperties": true
     }

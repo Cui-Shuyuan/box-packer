@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 namespace face_tiling {
-#include "../src/floating_height_intervals.hpp"
+#include "../src/face/floating_height_intervals.hpp"
 }
 
 int main() {

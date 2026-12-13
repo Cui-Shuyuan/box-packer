@@ -37,7 +37,7 @@ def main():
             source = root / "input.json"
             source.write_text(json.dumps(problem), encoding="utf-8")
             subprocess.run([
-                str(binary), "--face-tiling", "--threads", "1", "--time", "5",
+                str(binary), "--threads", "1", "--time", "5",
                 "--input", str(source), "--output", str(root), "--no-checkpoint",
             ], check=True, capture_output=True, timeout=20)
             return json.loads((root / "result.json").read_text(encoding="utf-8"))

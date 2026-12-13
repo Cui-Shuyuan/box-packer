@@ -4,9 +4,7 @@
 // same any_yaw()/Budget path used by Model::has_geometric_cavity_room(). It
 // checks semantic equivalence, wall preservation, fallback safety, the
 // explicit bypass flag, unresolved preservation and cache-only performance.
-#define main cavity_packer_cli_main
-#include "../src/main.cpp"
-#undef main
+#include "face_engine_harness.hpp"
 
 using namespace face_tiling;
 using namespace face_tiling::cavity_nofit;

@@ -4,21 +4,7 @@
 #include <vector>
 using namespace std;
 
-static constexpr double PI=3.141592653589793238462643383279502884;
-struct Vec2 {
-    double x=0,y=0;
-    Vec2()=default; Vec2(double a,double b):x(a),y(b){}
-    Vec2 operator+(const Vec2&o)const{return {x+o.x,y+o.y};}
-    Vec2 operator-(const Vec2&o)const{return {x-o.x,y-o.y};}
-    Vec2 operator*(double s)const{return {x*s,y*s};}
-    Vec2 operator/(double s)const{return {x/s,y/s};}
-};
-static double dot2(const Vec2&a,const Vec2&b){return a.x*b.x+a.y*b.y;}
-static double cross2(const Vec2&a,const Vec2&b){return a.x*b.y-a.y*b.x;}
-static double len2(const Vec2&a){return sqrt(dot2(a,a));}
-static double dist2(const Vec2&a,const Vec2&b){return len2(a-b);}
-static Vec2 perp_left(const Vec2&a){return {-a.y,a.x};}
-static Vec2 perp_right(const Vec2&a){return {a.y,-a.x};}
+#include "../src/core/geometry_types.hpp"
 #include "../src/curve_geometry.hpp"
 
 static int failures=0;
@@ -86,7 +72,27 @@ int main(){
     close(rb.lo.y,0,1e-9,"rounded bbox lo y");
     close(rb.hi.y,20,1e-9,"rounded bbox hi y");
 
+    {
+        Vec2 p;
+        // contact_tol_mm is a metric tolerance.  Two segments with a 0.27 mm
+        // gap must not intersect merely because 5% of a 6 mm segment would
+        // exceed that gap.
+        check(!line_intersection({0,0},{6,0},{3,0.27},{3,6.27},&p,0.05),
+              "line intersection rejects metric gap");
+        check(line_intersection({0,0},{6,0},{3,0.02},{3,6.02},&p,0.05),
+              "line intersection accepts metric tolerance");
+        if(fabs(p.x-3.0)>1e-9||fabs(p.y)>1e-9)
+            check(false,"line intersection metric witness",p.y,0.0);
+
+        auto circle_ring=circle_of({0,0},10).outer.edges.front();
+        auto miss=line_arc_intersections({0,0},{9.8,0},circle_ring,0.05);
+        check(miss.empty(),"line-arc rejects endpoint overshoot beyond tolerance");
+        auto near=line_arc_intersections({0,0},{9.98,0},circle_ring,0.05);
+        check(near.size()==1,"line-arc accepts endpoint within tolerance");
+        if(near.size()==1) close(near[0].x,10.0,1e-9,"line-arc near-tolerance x");
+    }
+
     if(failures){fprintf(stderr,"curve geometry tests failed: %d\n",failures);return 1;}
-    printf("curve geometry tests passed: line/arc area, exact bbox, point predicates, curved collision and translation intervals\n");
+    printf("curve geometry tests passed: line/arc area, exact bbox, point predicates, curved collision and translation intervals, metric intersection tolerances\n");
     return 0;
 }

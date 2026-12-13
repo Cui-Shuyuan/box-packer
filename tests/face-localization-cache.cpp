@@ -2,10 +2,8 @@
 // Runs without the layout gate: it includes the production translation unit
 // only to obtain the geometry types, then exercises the localization API and
 // its thread-local caches directly.
-#define main cavity_packer_cli_main
-#include "../src/main.cpp"
-#undef main
-#include "../src/face_localization.hpp"
+#include "face_engine_harness.hpp"
+#include "../src/face/face_localization.hpp"
 
 using namespace face_tiling;
 
