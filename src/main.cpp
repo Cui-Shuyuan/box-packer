@@ -4786,6 +4786,10 @@ struct CliOptions {
     bool cavity_source_prescreen=false;
     bool convert_checkpoint=false;
     bool no_scad=false;
+    bool preprocess=false;
+    string preprocess_reference;
+    optional<double> preprocess_tolerance;
+    optional<double> preprocess_box_fill_ratio;
     bool multi_type_branch=false;
     bool selftest=false;
     bool three_face=false;
@@ -4897,6 +4901,10 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--cavity-source-prescreen")o.cavity_source_prescreen=true;
         else if(a=="--convert-checkpoint")o.convert_checkpoint=true;
         else if(a=="--no-scad")o.no_scad=true;
+        else if(a=="--preprocess")o.preprocess=true;
+        else if(a=="--preprocess-reference")o.preprocess_reference=need(i,a);
+        else if(a=="--preprocess-tolerance")o.preprocess_tolerance=parse_double_arg(need(i,a),a);
+        else if(a=="--preprocess-box-fill-ratio")o.preprocess_box_fill_ratio=parse_double_arg(need(i,a),a);
         else if(a=="--selftest")o.selftest=true;
         else if(a=="--three-face")o.three_face=true;
         else if(a=="--face-tiling")o.face_tiling=true;
@@ -5033,6 +5041,10 @@ static void print_help(){
         <<"  --reuse-adjusted-checkpoint  with --resume: reuse fixed/public phase boundary after adjustable-only edits\n"
         <<"  --no-checkpoint              disable checkpoint writes\n"
         <<"  --no-scad                    disable OpenSCAD preview\n"
+        <<"  --preprocess                 convert raw mesh boxes and polyline outlines to primitive JSON\n"
+        <<"  --preprocess-reference FILE  optional current-input JSON used for preprocessing comparison\n"
+        <<"  --preprocess-tolerance N     polyline line/arc fit tolerance in mm (default 0.10)\n"
+        <<"  --preprocess-box-fill-ratio N  minimum mesh-volume/bbox-volume ratio for a box (default 0.85)\n"
         <<"  --use-contour-features       use optional line/arc/circle annotations for candidate anchors\n"
         <<"  --contour-anchor-min-length N  minimum long-feature anchor length (default 2 mm)\n"
         <<"  --contour-arc-min-length N     ignore candidate arcs shorter than N (default 5 mm)\n"
@@ -5260,6 +5272,8 @@ static int run_gpu_golden_test(){
 }
 #endif
 
+#include "preprocess.hpp"
+
 int main(int argc,char**argv){
     CliOptions opts;
     try{opts=parse_cli(argc,argv);}catch(const exception&e){cerr<<e.what()<<"\n";return 2;}
@@ -5302,6 +5316,10 @@ int main(int argc,char**argv){
     try{
         fs::create_directories(outdir);
         Json raw=parse_json_file(opts.input);
+        if (opts.preprocess) {
+            Json report=packing_preprocess::run(raw,opts,outdir);
+            return report.at("summary").at("unsupported_parts").n(0)>0 ? 1 : 0;
+        }
         if(opts.three_face&&opts.face_tiling) throw runtime_error("INVALID: choose one face-search mode");
         if(opts.internal_lns) {
             if(!opts.face_tiling || !opts.contact_groups)

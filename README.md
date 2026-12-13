@@ -25,6 +25,18 @@ the derived `outer`/`holes` point ring is only a bounded-error acceleration
 cache. Exact collision, support-area, point-in-region and translation-interval
 decisions use the line/arc kernel. See `docs/GEOMETRY_MODEL.md`.
 
+## Preprocessing
+
+Raw mesh boxes and dense polyline outlines can be normalized without running
+search:
+
+```bash
+./bin/cavity-packer --preprocess --input raw.json --output runs/preprocess \
+  --preprocess-reference examples/small_demo.json --preprocess-tolerance 0.08
+```
+
+See `docs/PREPROCESSING.md`.
+
 ## Input / output
 
 - Input examples are under `examples/`.
