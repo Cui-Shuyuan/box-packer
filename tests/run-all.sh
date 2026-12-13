@@ -9,6 +9,7 @@ python3 tests/height-interval.py
 python3 tests/curve-geometry.py
 python3 tests/curve-cli.py "$BIN"
 python3 tests/preprocess-test.py "$BIN"
+python3 tests/seti-reference-test.py "$BIN"
 python3 tests/face-layout-graph-v2.py "$BIN"
 python3 tests/face-layout-graph.py "$BIN"
 python3 tests/layout-seed.py "$BIN"

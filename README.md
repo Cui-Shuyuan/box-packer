@@ -25,6 +25,13 @@ the derived `outer`/`holes` point ring is only a bounded-error acceleration
 cache. Exact collision, support-area, point-in-region and translation-interval
 decisions use the line/arc kernel. See `docs/GEOMETRY_MODEL.md`.
 
+## Standard input and reference data
+
+- Protocol: `docs/STANDARD_INPUT_PROTOCOL.md`
+- JSON Schema: `schemas/packing-input.schema.json`
+- Full SETI reference: `examples/seti-reference/packing_input.json`
+- SETI source/simplification manifest: `examples/seti-reference/part_manifest.json`
+
 ## Preprocessing
 
 Raw mesh boxes and dense polyline outlines can be normalized without running
