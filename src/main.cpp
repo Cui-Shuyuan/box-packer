@@ -37,9 +37,128 @@
 #include <unordered_set>
 #include <variant>
 #include <vector>
+#include <new>
+#include <cstddef>
+#ifdef PACKER_ENABLE_GPU_VALIDATION
+#include "gpu_candidate_validation.hpp"
+#endif
+#if defined(__linux__)
+#include <unistd.h>
+#include <malloc.h>
+#endif
 
 using namespace std;
 namespace fs = std::filesystem;
+
+#ifdef PACKER_MEMPROFILE
+struct MemProfileSite {
+    atomic<uintptr_t> caller{0};
+    atomic<int64_t> live_bytes{0};
+};
+static constexpr size_t MEMPROFILE_SITES=65536;
+static MemProfileSite g_memprofile_sites[MEMPROFILE_SITES];
+static atomic<int64_t> g_memprofile_live_bytes{0};
+static atomic<int64_t> g_memprofile_allocations{0};
+
+struct alignas(max_align_t) MemProfileHeader {
+    size_t size=0;
+    MemProfileSite* site=nullptr;
+};
+static_assert(sizeof(MemProfileHeader)%alignof(max_align_t)==0, "profile header alignment");
+
+static MemProfileSite* memprofile_site_for(uintptr_t caller) {
+    uint64_t h=caller;
+    h^=h>>33; h*=0xff51afd7ed558ccdULL; h^=h>>33;
+    for (size_t probe=0;probe<256;++probe) {
+        auto& site=g_memprofile_sites[(h+probe)&(MEMPROFILE_SITES-1)];
+        uintptr_t expected=0;
+        if (site.caller.compare_exchange_strong(expected,caller,memory_order_relaxed) ||
+            expected==caller)
+            return &site;
+    }
+    return &g_memprofile_sites[0];
+}
+void* operator new(size_t size) {
+    if (size==0) size=1;
+    void* raw=malloc(sizeof(MemProfileHeader)+size);
+    if (!raw) throw bad_alloc();
+    auto* header=static_cast<MemProfileHeader*>(raw);
+    header->size=size;
+    header->site=memprofile_site_for(
+        reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+    header->site->live_bytes.fetch_add(static_cast<int64_t>(size),memory_order_relaxed);
+    g_memprofile_live_bytes.fetch_add(static_cast<int64_t>(size),memory_order_relaxed);
+    g_memprofile_allocations.fetch_add(1,memory_order_relaxed);
+    return header+1;
+}
+void* operator new[](size_t size) { return operator new(size); }
+void operator delete(void* ptr) noexcept {
+    if (!ptr) return;
+    auto* header=static_cast<MemProfileHeader*>(ptr)-1;
+    header->site->live_bytes.fetch_sub(static_cast<int64_t>(header->size),memory_order_relaxed);
+    g_memprofile_live_bytes.fetch_sub(static_cast<int64_t>(header->size),memory_order_relaxed);
+    free(header);
+}
+void operator delete[](void* ptr) noexcept { operator delete(ptr); }
+void operator delete(void* ptr,size_t) noexcept { operator delete(ptr); }
+void operator delete[](void* ptr,size_t) noexcept { operator delete(ptr); }
+struct MemProfileDumper {
+    ~MemProfileDumper() {
+        struct Row { int64_t live; uintptr_t caller; };
+        vector<Row> rows;
+        rows.reserve(24);
+        for (const auto& site : g_memprofile_sites) {
+            const int64_t live=site.live_bytes.load(memory_order_relaxed);
+            if (live<=0) continue;
+            rows.push_back({live,site.caller.load(memory_order_relaxed)});
+        }
+        sort(rows.begin(),rows.end(),[](const Row& a,const Row& b){return a.live>b.live;});
+        fprintf(stderr,"MEMPROFILE live_bytes=%lld allocations=%lld sites=%zu\n",
+            (long long)g_memprofile_live_bytes.load(memory_order_relaxed),
+            (long long)g_memprofile_allocations.load(memory_order_relaxed),rows.size());
+        for (size_t i=0;i<min<size_t>(rows.size(),24);++i)
+            fprintf(stderr,"MEMPROFILE site[%zu] live=%lld addr=0x%llx\n",i,
+                (long long)rows[i].live,(unsigned long long)rows[i].caller);
+    }
+};
+static MemProfileDumper g_memprofile_dumper;
+#endif
+
+
+// Best-effort current process RSS for the Linux/WSL production build. Other
+// platforms return 0 and simply do not enforce the optional graph memory guard.
+static void log_malloc_stats(const string& tag) {
+#if defined(__linux__)
+    const struct mallinfo2 info=mallinfo2();
+    cerr<<"MALLOC_STATS tag="<<tag
+        <<" arena="<<info.arena
+        <<" ordblks="<<info.ordblks
+        <<" hblkhd="<<info.hblkhd
+        <<" uordblks="<<info.uordblks
+        <<" fordblks="<<info.fordblks
+        <<" keepcost="<<info.keepcost<<endl;
+#else
+    (void)tag;
+#endif
+}
+static void trim_process_heap() {
+#if defined(__linux__)
+    malloc_trim(0);
+#endif
+}
+
+static size_t process_resident_kb() {
+#if defined(__linux__)
+    ifstream statm("/proc/self/statm");
+    size_t total_pages=0,resident_pages=0;
+    if (statm >> total_pages >> resident_pages) {
+        const long page_size=sysconf(_SC_PAGESIZE);
+        if (page_size>0)
+            return resident_pages*static_cast<size_t>(page_size)/1024;
+    }
+#endif
+    return 0;
+}
 
 // ---------------------------------------------------------------------------
 // Minimal JSON DOM.  It is deliberately small and dependency-free.
@@ -337,6 +456,9 @@ struct Vec3 {
 static double dot3(const Vec3&a,const Vec3&b){return a.x*b.x+a.y*b.y+a.z*b.z;}
 static double len3(const Vec3&a){return sqrt(dot3(a,a));}
 static double dist3(const Vec3&a,const Vec3&b){return len3(a-b);}
+
+// Opposite headings have the same rectangular footprint.
+static constexpr array<pair<double,double>,2> box_planar_headings{{{1.,0.},{0.,1.}}};
 
 struct Poly {
     vector<Vec2> outer;
@@ -763,7 +885,7 @@ struct Version {
     vector<OrientedShape> orientations;
     bool capacity_valid=true;
     string capacity_reason;
-    // Some current SETI modules have precomputed conservative cavity capacity
+    // Some input containers provide precomputed conservative cavity capacity
     // and/or measured inner dimensions.  When supplied, these override the
     // generic wall/bottom/lid formula for content-capacity validation.
     double declared_capacity_ml=-1.0;
@@ -798,7 +920,7 @@ struct PartType {
 };
 struct SearchConfig {
     int threads=8;
-    double time_budget_sec=10.0;
+    double time_budget_sec=0.0;
     size_t beam_width=64;
     size_t max_candidates_per_state=512;
     size_t probe_candidates=64;
@@ -1193,7 +1315,8 @@ static vector<OrientedShape> build_orientations(const ShapeDef& shape,const Json
     } else {
         string down=partj.at("down_faces").s(cfg.extra.at("down_faces").s("all"));
         if(down!="all") throw runtime_error("UNSUPPORTED: box down_faces='"+down+"' in v1; only 'all' (all six box faces) is implemented");
-        // 24 proper signed-permutation rotations.
+        // The signed-permutation rotations already cover all axis-aligned box poses.
+        angles={0.};
         vector<int> perm={0,1,2};
         do{
             for(int signs=0;signs<8;++signs){
@@ -1202,7 +1325,7 @@ static vector<OrientedShape> build_orientations(const ShapeDef& shape,const Json
                 if(det>0){ array<double,16> T=mat_identity(); for(int r=0;r<3;++r)for(int c=0;c<3;++c)T[r*4+c]=R[r][c]; bases.push_back(T); }
             }
         }while(next_permutation(perm.begin(),perm.end()));
-        limitations.push_back("Boxes: all six local faces are considered; only a logical face with area strictly >100 mm^2 is emitted as a down orientation. In-plane rotation is the finite configured angle list.");
+        limitations.push_back("Boxes: all six local faces are considered; only a logical face with area strictly >100 mm^2 is emitted as a down orientation. Boxes remain parallel to the container axes.");
     }
     vector<OrientedShape> out; unordered_set<string> seen;
     bool anySupportedFace=false;
@@ -1263,7 +1386,7 @@ static SearchConfig parse_search_config(const Json& j){
     auto getn=[&](const char* k,double def){return j.has(k)?j.at(k).n(def):def;};
     auto geti=[&](const char* k,long long def)->long long{return j.has(k)?(long long)llround(j.at(k).n((double)def)):def;};
     c.threads=(int)geti("threads",8);
-    c.time_budget_sec=getn("time_budget_sec",10.0);
+    c.time_budget_sec=getn("time_budget_sec",0.0);
     c.beam_width=(size_t)max(1LL,geti("beam_width",64));
     c.max_candidates_per_state=(size_t)max(1LL,geti("max_candidates_per_state",512));
     c.probe_candidates=(size_t)max(1LL,geti("probe_candidates",64));
@@ -1292,7 +1415,8 @@ static SearchConfig parse_search_config(const Json& j){
     if(c.threads<1)c.threads=1;
     if(!(c.sample_step_mm>0)) throw runtime_error("INVALID: sample_step_mm must be >0");
     if(c.contact_tol_mm<0||c.collision_eps_mm<0||c.point_distinct_eps_mm<0) throw runtime_error("INVALID: tolerances must be non-negative");
-    if(!(c.time_budget_sec>0)) throw runtime_error("INVALID: time_budget_sec must be >0");
+    if(!isfinite(c.time_budget_sec)||c.time_budget_sec<0)
+        throw runtime_error("INVALID: time_budget_sec must be finite and nonnegative (0 is unlimited)");
     if(!(c.retry_scale>1.0)) c.retry_scale=2.0;
     return c;
 }
@@ -1398,7 +1522,9 @@ static Problem parse_problem(const Json& raw,const string& source_path,bool buil
     for(auto&pt:pb.parts) if(pt.phase<0||pt.phase>2) throw runtime_error("INVALID: part "+pt.id+" has unsupported phase");
     // Explicitly report the large-side-face limitation for extruded polygons.
     size_t largeSideFaces=0;
+    bool has_boxes=false;
     for(auto&pt:pb.parts) for(auto&v:pt.versions){
+        has_boxes|=v.shape.kind==ShapeDef::Kind::Box;
         if(v.shape.kind==ShapeDef::Kind::PolygonExtrusion){
             for(auto&sf:v.shape.base_poly.outer){
                 (void)sf;
@@ -1409,9 +1535,11 @@ static Problem parse_problem(const Json& raw,const string& source_path,bool buil
     }
     if(largeSideFaces){ pb.limitations.push_back(to_string(largeSideFaces)+" polygonal-extrusion side faces have area >100 mm^2 but are not offered as down orientations in v1. This is an explicit unsupported orientation class, not a silent box approximation."); }
     if(raw.at("limitations").is_arr()) for(auto&x:raw.at("limitations").a()) if(x.is_str()) pb.limitations.push_back("INPUT: "+x.s());
-    string canon=json_dump(raw,0);
-    pb.full_hash=to_string(fnv1a64(canon));
-    pb.fixed_hash=to_string(fnv1a64(make_fixed_hash_json(raw,pb.input_version)));
+    // Saved states can contain oblique boxes, and saved cursor/orientation
+    // indices describe the old candidate order.
+    const string box_policy=has_boxes ? "|axis-aligned-boxes-v1" : "";
+    pb.full_hash=to_string(fnv1a64(json_dump(raw,0)+box_policy));
+    pb.fixed_hash=to_string(fnv1a64(make_fixed_hash_json(raw,pb.input_version)+box_policy));
     return pb;
 }
 
@@ -1718,13 +1846,26 @@ static bool state_complete(const State&s){return s.phase>=3;}
 // ---------------------------------------------------------------------------
 // Budget, statistics, candidate generation
 // ---------------------------------------------------------------------------
+static chrono::steady_clock::time_point search_deadline_after(
+        chrono::steady_clock::time_point start,double seconds) {
+    using Clock=chrono::steady_clock;
+    if (!isfinite(seconds) || seconds<0)
+        throw runtime_error("INVALID: time budget must be finite and nonnegative (0 is unlimited)");
+    if (seconds==0) return Clock::time_point::max();
+    const auto max_seconds=chrono::duration<double>(Clock::time_point::max().time_since_epoch()).count()
+        -chrono::duration<double>(start.time_since_epoch()).count();
+    if (seconds>=max_seconds)
+        throw runtime_error("INVALID: time budget exceeds the clock range");
+    return start+chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
+}
+
 struct SearchBudget {
     chrono::steady_clock::time_point start;
     chrono::steady_clock::time_point deadline;
     atomic<bool> canceled{false};
     atomic<size_t> expansion_slots{0};
     size_t max_expansions=0;
-    SearchBudget(double seconds,size_t maxexp):start(chrono::steady_clock::now()),deadline(start+chrono::duration_cast<chrono::steady_clock::duration>(chrono::duration<double>(seconds))),max_expansions(maxexp){}
+    SearchBudget(double seconds,size_t maxexp):start(chrono::steady_clock::now()),deadline(search_deadline_after(start,seconds)),max_expansions(maxexp){}
     bool time_expired()const{return chrono::steady_clock::now()>=deadline;}
     bool expired()const{return canceled.load(memory_order_relaxed)||time_expired();}
     bool acquire_expansion_slot(){
@@ -4122,6 +4263,7 @@ static void write_human_summary(const Problem&pb,const SearchConfig&cfg,const St
 // ---------------------------------------------------------------------------
 struct CliOptions {
     string input,output,resume,checkpoint;
+    string layout_seed;
     string verify_layout;
     string probe_seed,probe_type;
     optional<double> probe_seconds;
@@ -4140,7 +4282,6 @@ struct CliOptions {
     optional<size_t> hardest_first_top_k;
     optional<size_t> hardest_first_probe_candidates;
     optional<size_t> hardest_first_batch;
-    optional<double> hardest_first_probe_seconds;
     optional<double> hardest_first_progress_every_sec;
     optional<size_t> hardest_first_max_trials_per_frame;
     bool hardest_first_honor_phases=false;
@@ -4149,7 +4290,6 @@ struct CliOptions {
     vector<string> defer_types;
     optional<int> threads;
     optional<double> time_sec, checkpoint_every_sec;
-    optional<double> cavity_proof_ms;
     optional<size_t> beam_width,max_candidates,probe_candidates,probe_shortlist,max_expansions,max_solutions,max_local_states,memory_mb,checkpoint_every;
     optional<size_t> max_type_branches,probe_attempt_budget,expansion_attempt_budget;
     optional<size_t> retry_limit;
@@ -4160,6 +4300,8 @@ struct CliOptions {
     bool use_contour_features=false;
     bool contact_events=false;
     bool contact_groups=false;
+    bool improve_after_solution=false;
+    bool internal_lns=false;
     bool no_contour_circle_contacts=false;
     bool retry_on_exhaustion=false;
     bool retry_restart_from_root=false;
@@ -4172,16 +4314,19 @@ struct CliOptions {
     bool largest_remaining_cavity_prune=false;
     bool largest_remaining_cavity_shape_prune=false;
     bool largest_remaining_cavity_exact_prune=false;
+    bool box_aabb_lookahead_prune=false;
+    bool candidate_reuse_probe=false;
     bool cavity_metrics=false;
     bool cavity_line_localization=false;
     bool cavity_source_prescreen=false;
-    size_t cavity_proof_audit=0;
     bool convert_checkpoint=false;
     bool no_scad=false;
     bool multi_type_branch=false;
     bool selftest=false;
     bool three_face=false;
     bool face_tiling=false;
+    bool gpu_validation=false;
+    bool gpu_golden_test=false;
     bool help=false;
 };
 static long long parse_ll_arg(const string&s,const string&flag){try{size_t p=0;long long v=stoll(s,&p);if(p!=s.size())throw;return v;}catch(...){throw runtime_error("INVALID: bad numeric value for "+flag+": "+s);}}
@@ -4195,6 +4340,7 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--output")o.output=need(i,a);
         else if(a=="--resume")o.resume=need(i,a);
         else if(a=="--verify-layout")o.verify_layout=need(i,a);
+        else if(a=="--layout-seed"||a=="--seed-layout"||a=="--initial-layout"||a=="--start-layout")o.layout_seed=need(i,a);
         else if(a=="--probe-seed")o.probe_seed=need(i,a);
         else if(a=="--probe-type")o.probe_type=need(i,a);
         else if(a=="--probe-seconds")o.probe_seconds=parse_double_arg(need(i,a),a);
@@ -4212,7 +4358,6 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--hardest-first-top-k")o.hardest_first_top_k=(size_t)max(0LL,parse_ll_arg(need(i,a),a));
         else if(a=="--hardest-first-probe-candidates")o.hardest_first_probe_candidates=(size_t)max(0LL,parse_ll_arg(need(i,a),a));
         else if(a=="--hardest-first-batch")o.hardest_first_batch=(size_t)max(0LL,parse_ll_arg(need(i,a),a));
-        else if(a=="--hardest-first-probe-seconds")o.hardest_first_probe_seconds=parse_double_arg(need(i,a),a);
         else if(a=="--hardest-first-progress-every-sec")o.hardest_first_progress_every_sec=parse_double_arg(need(i,a),a);
         else if(a=="--hardest-first-max-trials-per-frame")o.hardest_first_max_trials_per_frame=(size_t)max(0LL,parse_ll_arg(need(i,a),a));
         else if(a=="--hardest-first-honor-phases")o.hardest_first_honor_phases=true;
@@ -4251,11 +4396,27 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--use-contour-features")o.use_contour_features=true;
         else if(a=="--contact-events")o.contact_events=true;
         else if(a=="--contact-groups")o.contact_events=o.contact_groups=true;
+        else if(a=="--improve-after-solution")o.improve_after_solution=true;
+        else if(a=="--internal-lns")o.internal_lns=true;
         else if(a=="--contour-anchor-min-length")o.contour_anchor_min_length=parse_double_arg(need(i,a),a);
         else if(a=="--contour-arc-min-length")o.contour_arc_candidate_min_length=parse_double_arg(need(i,a),a);
         else if(a=="--contour-arc-min-radius")o.contour_arc_candidate_min_radius=parse_double_arg(need(i,a),a);
         else if(a=="--no-contour-circle-contacts")o.no_contour_circle_contacts=true;
-        else if(a=="--seed")o.seed=(unsigned)parse_ll_arg(need(i,a),a);
+        else if(a=="--seed") {
+            // Backward compatibility: --seed remains the deterministic random
+            // seed when numeric.  A nonnumeric value is interpreted as the
+            // unified layout seed path so older experiment launchers can pass
+            // a layout file without a second flag.
+            const string value=need(i,a);
+            size_t parsed=0;
+            try {
+                const long long number=stoll(value,&parsed);
+                if (parsed!=value.size()) throw runtime_error("not numeric");
+                o.seed=static_cast<unsigned>(number);
+            } catch (...) {
+                o.layout_seed=value;
+            }
+        }
         else if(a=="--reuse-adjusted-checkpoint")o.reuse_adjusted_checkpoint=true;
         else if(a=="--no-checkpoint")o.no_checkpoint=true;
         else if(a=="--debug-profile")o.debug_profile=true;
@@ -4264,20 +4425,18 @@ static CliOptions parse_cli(int argc,char**argv){
         else if(a=="--largest-remaining-cavity-prune")o.largest_remaining_cavity_prune=true;
         else if(a=="--largest-remaining-cavity-shape-prune")o.largest_remaining_cavity_shape_prune=true;
         else if(a=="--largest-remaining-cavity-exact-prune")o.largest_remaining_cavity_exact_prune=true;
-        else if(a=="--cavity-proof-ms")o.cavity_proof_ms=parse_double_arg(need(i,a),a);
+        else if(a=="--box-aabb-lookahead-prune")o.box_aabb_lookahead_prune=true;
+        else if(a=="--candidate-reuse-probe")o.candidate_reuse_probe=true;
         else if(a=="--cavity-metrics")o.cavity_metrics=true;
         else if(a=="--cavity-line-localization")o.cavity_line_localization=true;
         else if(a=="--cavity-source-prescreen")o.cavity_source_prescreen=true;
-        else if(a=="--cavity-proof-audit") {
-            const auto value=parse_ll_arg(need(i,a),a);
-            if (value<0) throw runtime_error("INVALID: --cavity-proof-audit must be nonnegative");
-            o.cavity_proof_audit=static_cast<size_t>(value);
-        }
         else if(a=="--convert-checkpoint")o.convert_checkpoint=true;
         else if(a=="--no-scad")o.no_scad=true;
         else if(a=="--selftest")o.selftest=true;
         else if(a=="--three-face")o.three_face=true;
         else if(a=="--face-tiling")o.face_tiling=true;
+        else if(a=="--gpu-validation")o.gpu_validation=true;
+        else if(a=="--gpu-golden-test")o.gpu_golden_test=true;
         else if(a=="--help"||a=="-h")o.help=true;
         else throw runtime_error("INVALID: unknown argument '"+a+"'");
     }
@@ -4326,7 +4485,8 @@ static void apply_runtime_overrides(SearchConfig&cfg,const CliOptions&o){
     if(o.no_contour_circle_contacts)cfg.extra["contour_circle_contacts"]=false;
     if(o.seed)cfg.seed=*o.seed;
     if(o.no_scad)cfg.produce_scad=false;
-    if(!(cfg.time_budget_sec>0))throw runtime_error("INVALID: time budget must be >0");
+    if(!isfinite(cfg.time_budget_sec)||cfg.time_budget_sec<0)
+        throw runtime_error("INVALID: time budget must be finite and nonnegative (0 is unlimited)");
     if(!(cfg.sample_step_mm>0))throw runtime_error("INVALID: sample step must be >0");
 }
 static int exit_code_for_error(const string&m){
@@ -4342,7 +4502,7 @@ static void print_help(){
     cout<<"cavity-packer C++20 prototype\n"
         <<"Usage: cavity-packer --input FILE --output DIR [options]\n"
         <<"  --threads N                  worker threads (default 8; use 1 for reproducible order)\n"
-        <<"  --time SECONDS               search time budget\n"
+        <<"  --time SECONDS               total search time budget (0 or omitted without input budget: unlimited)\n"
         <<"  --three-face                 exhaust rectangular layouts by three wide face contacts\n"
         <<"  --face-tiling                single-layer convex faces with contact-derived angle and XY\n"
         <<"  --beam-width N               global beam width\n"
@@ -4365,11 +4525,10 @@ static void print_help(){
         <<"  --resume FILE                resume --hardest-first from a v2 checkpoint (DFS stack + candidate cursors)\n"
         <<"  --checkpoint FILE            output path for the v2 hardest-first checkpoint JSON\n"
         <<"  --checkpoint-every-sec N     timed v2 checkpoint interval (default 30; 0 disables timed saves)\n"
-        <<"  --hardest-first-seconds N    wall-clock budget for this --hardest-first invocation\n"
+        <<"  --hardest-first-seconds N    alias for --time in hardest-first mode\n"
         <<"  --hardest-first-top-k N      static-difficulty shortlist probed per state (0 = all remaining; default 4)\n"
         <<"  --hardest-first-probe-candidates N  candidate-count cap per probe (default 16)\n"
         <<"  --hardest-first-batch N      append-only candidate continuation batch size (default: probe cap)\n"
-        <<"  --hardest-first-probe-seconds N  per-type probe wall budget before treating zero as incomplete (default 1.0)\n"
         <<"  --hardest-first-progress-every-sec N  live progress interval (default 10.0)\n"
         <<"  --hardest-first-max-trials-per-frame N  heuristic cap on candidate trials per frame; 0 = exhaust (default 0)\n"
         <<"  --hardest-first-honor-phases  keep public/fixed/adjustable phase ordering (default: dynamic selection across all remaining)\n"
@@ -4379,14 +4538,17 @@ static void print_help(){
         <<"  --debug-profile             log exclusive phase timings for face-tiling depth-first search\n"
         <<"  --contact-events            derive poses from numbered contact equations (--face-tiling --no-checkpoint)\n"
         <<"  --contact-groups            solve one pose per fitted contact group with bottom support\n"
+        <<"  --layout-seed FILE          start the contact-group layout graph from a face-layout-poses/v1 seed\n"
+        <<"  --improve-after-solution    use the remaining time to seek lower lid lift (layout graph)\n"
+        <<"  --internal-lns              persistent single-graph direction/LNS scheduler (implies --improve-after-solution)\n"
         <<"  --local-rect-cover          use precomputed inner rectangles for nominal three-face screening\n"
         <<"  --cavity-constraints        query forbidden translation regions without splitting free space\n"
         <<"  --largest-remaining-cavity-prune  per-cavity volume upper-bound prune for the largest remaining part\n"
         <<"  --largest-remaining-cavity-shape-prune  also compare cavity cross-section dimensions and available height\n"
         <<"  --largest-remaining-cavity-exact-prune  also test true polygons with no-fit regions and critical yaw events\n"
-        <<"  --cavity-proof-ms N          per-layout no-fit time budget in ms (default 150; 0 uses remaining search time)\n"
+        <<"  --box-aabb-lookahead-prune   conservatively reject a child when the largest remaining box has no inner-cover-free placement\n"
+        <<"  --candidate-reuse-probe      reuse locally unaffected sibling candidates (experimental)\n"
         <<"  --cavity-metrics             overlay opt-in exact-cavity diagnostics and phase timings\n"
-        <<"  --cavity-proof-audit N       retry up to N unresolved exact proofs at 2x and 10x budget\n"
         <<"  --cavity-line-localization   conservatively filter exact-prune support lines (default off)\n"
         <<"  --cavity-source-prescreen    conservatively skip impossible obstacle support-line sources (default off)\n"
         <<"  --ignore-type ID             DIAGNOSTIC: exclude a part type from search/completeness (repeatable)\n"
@@ -4395,12 +4557,12 @@ static void print_help(){
         <<"  --verify-layout FILE         check face-tiling poses against the input shapes\n"
         <<"  --probe-seed FILE            local probe: treat this partial layout as fixed seed\n"
         <<"  --probe-type ID              only probe candidate placements for this part type\n"
-        <<"  --probe-seconds N            per-type local probe budget (default 5)\n"
+        <<"  --probe-seconds N            alias for --time in probe mode\n"
         <<"  --probe-release N            try releasing and reinserting nearby seed parts (default 0)\n"
         <<"  --backtrack-seed FILE       DFS over candidate poses from a partial seed\n"
         <<"  --backtrack-target ID       target missing type to place (repeatable)\n"
         <<"  --backtrack-release ID      existing seed type to release/reassign (repeatable)\n"
-        <<"  --backtrack-seconds N       total backtracking budget (default 30)\n"
+        <<"  --backtrack-seconds N       alias for --time in backtrack mode\n"
         <<"  --backtrack-max-candidates N optional hard cap for diagnostics; 0 = enumerate all candidates\n"
         <<"  --convert-checkpoint         read --resume and write a compact face-tiling checkpoint without searching\n"
         <<"  --reuse-adjusted-checkpoint  with --resume: reuse fixed/public phase boundary after adjustable-only edits\n"
@@ -4411,6 +4573,8 @@ static void print_help(){
         <<"  --contour-arc-min-length N     ignore candidate arcs shorter than N (default 5 mm)\n"
         <<"  --contour-arc-min-radius N     ignore candidate arcs with radius < N (default 1 mm)\n"
         <<"  --no-contour-circle-contacts   disable exact whole-circle contact equations\n"
+        <<"  --gpu-validation             enable explicit batched CUDA collision validation (GPU build)\n"
+        <<"  --gpu-golden-test            run GPU-vs-CPU collision golden test and print JSON\n"
         <<"  --selftest                   run built-in rule tests and print JSON\n"
         <<"Geometry/candidate overrides: --sample-step --contact-tol --collision-eps --point-distinct-eps\n";
 }
@@ -4512,10 +4676,153 @@ static void update_final_peak(SearchRunState&run,const VisitedRegistry&visited,S
 #include "three_face.hpp"
 #include "face_tiling.hpp"
 
+#ifdef PACKER_ENABLE_GPU_VALIDATION
+static Poly golden_rect(double x0,double y0,double x1,double y1){
+    Poly p; p.outer={{x0,y0},{x1,y0},{x1,y1},{x0,y1}}; return p;
+}
+static Poly golden_rotated_rect(double cx,double cy,double w,double h,double angle){
+    const double c=cos(angle),s=sin(angle);
+    Poly p;
+    for(auto [x,y] : {pair{-w*.5,-h*.5},pair{w*.5,-h*.5},pair{w*.5,h*.5},pair{-w*.5,h*.5}}) {
+        p.outer.push_back({cx+c*x-s*y,cy+s*x+c*y});
+    }
+    return p;
+}
+static Poly golden_l_shape(double cx=0,double cy=0){
+    Poly p; p.outer={{cx,cy},{cx+8,cy},{cx+8,cy+3},{cx+3,cy+3},
+                     {cx+3,cy+9},{cx,cy+9}}; return p;
+}
+static Poly golden_holed_square(double cx=0,double cy=0){
+    Poly p; p.outer={{cx,cy},{cx+10,cy},{cx+10,cy+10},{cx,cy+10}};
+    p.holes.push_back({{cx+3,cy+3},{cx+7,cy+3},{cx+7,cy+7},{cx+3,cy+7}});
+    return p;
+}
+static Poly golden_star(double cx,double cy,int points=125){
+    Poly p;
+    for(int i=0;i<2*points;++i){
+        const double angle=2.0*3.141592653589793*i/(2*points);
+        const double radius=(i&1)?6.0:10.0;
+        p.outer.push_back({cx+radius*cos(angle),cy+radius*sin(angle)});
+    }
+    return p;
+}
+static gpu_validation::PolygonView golden_view(const Poly& p,bool complex){
+    gpu_validation::PolygonView v;
+    v.outer_points=reinterpret_cast<const double*>(p.outer.data());
+    v.outer_count=static_cast<uint32_t>(p.outer.size());
+    v.hole_count=static_cast<uint32_t>(p.holes.size());
+    for(size_t i=0;i<p.holes.size();++i){
+        v.holes[i].points=reinterpret_cast<const double*>(p.holes[i].data());
+        v.holes[i].vertex_count=static_cast<uint32_t>(p.holes[i].size());
+    }
+    v.complex=complex;
+    v.min_x=v.max_x=p.outer.front().x; v.min_y=v.max_y=p.outer.front().y;
+    for(const auto& q:p.outer){
+        v.min_x=min(v.min_x,q.x); v.max_x=max(v.max_x,q.x);
+        v.min_y=min(v.min_y,q.y); v.max_y=max(v.max_y,q.y);
+    }
+    return v;
+}
+static bool golden_cpu_collision(const Poly& a,const Poly& b,bool complex){
+    return complex ? face_tiling::sweep::overlap(a,b)
+                   : face_tiling::Model::convex_overlap(a,b);
+}
+static int run_gpu_golden_test(){
+    struct Case { string name; Poly a,b; bool complex; };
+    vector<Case> cases;
+    cases.push_back({"convex_overlap",golden_rect(0,0,10,10),golden_rect(5,5,15,15),false});
+    cases.push_back({"convex_separated",golden_rect(0,0,10,10),golden_rect(11,0,21,10),false});
+    cases.push_back({"convex_edge_touch",golden_rect(0,0,10,10),golden_rect(10,0,20,10),false});
+    cases.push_back({"convex_vertex_touch",golden_rect(0,0,10,10),golden_rect(10,10,20,20),false});
+    cases.push_back({"convex_containment",golden_rect(0,0,10,10),golden_rect(2,2,4,4),false});
+    cases.push_back({"convex_rotated_cross",golden_rotated_rect(0,0,10,3,.4),
+                     golden_rotated_rect(0,0,3,10,1.1),false});
+    cases.push_back({"concave_overlap",golden_l_shape(),golden_l_shape(2,1),true});
+    cases.push_back({"concave_contained",golden_l_shape(),golden_l_shape(1,1),true});
+    cases.push_back({"concave_edge_touch",golden_l_shape(),golden_l_shape(8,0),true});
+    cases.push_back({"holed_overlap",golden_holed_square(),golden_holed_square(5,5),true});
+    cases.push_back({"inside_hole_clear",golden_holed_square(),golden_rect(4,4,6,6),true});
+    cases.push_back({"hole_ring_crossing",golden_holed_square(),golden_rect(2,2,8,8),true});
+    cases.push_back({"identical_concave",golden_l_shape(),golden_l_shape(),true});
+    cases.push_back({"identical_holed",golden_holed_square(),golden_holed_square(),true});
+    cases.push_back({"large_general_pair",golden_star(0,0),golden_star(3,2),true});
+    std::mt19937_64 rng(0x5eed1234ULL);
+    std::uniform_real_distribution<double> angle(-3.141592653589793,3.141592653589793);
+    std::uniform_real_distribution<double> delta(-12.,12.);
+    for(int i=0;i<120;++i){
+        const Poly a=golden_rotated_rect(0,0,4+rng()%9,3+rng()%8,angle(rng));
+        const Poly b=golden_rotated_rect(delta(rng),delta(rng),4+rng()%9,3+rng()%8,angle(rng));
+        cases.push_back({"random_convex_"+to_string(i),a,b,false});
+    }
+    for(int i=0;i<120;++i){
+        Poly a=golden_l_shape();
+        Poly b=golden_l_shape(delta(rng),delta(rng));
+        if(i&1){ b=golden_holed_square(delta(rng),delta(rng)); }
+        cases.push_back({"random_general_"+to_string(i),a,b,true});
+    }
+    Json::Array failures;
+    int checked=0,matched=0,unsupported=0,errors=0;
+    for(const auto& c:cases){
+        const bool cpu=golden_cpu_collision(c.a,c.b,c.complex);
+        auto va=golden_view(c.a,c.complex);
+        auto vb=golden_view(c.b,c.complex);
+        std::string err;
+        const auto outcome=gpu_validation::validate_candidate(va,&vb,1,&err);
+        if(outcome==gpu_validation::Outcome::unsupported){++unsupported;continue;}
+        if(outcome==gpu_validation::Outcome::error){
+            ++errors;
+            failures.push_back(Json::Object{{"case",c.name},{"error",err}});
+            continue;
+        }
+        const bool gpu=outcome==gpu_validation::Outcome::collision;
+        ++checked;
+        if(cpu==gpu) ++matched;
+        else failures.push_back(Json::Object{{"case",c.name},{"cpu_collision",cpu},
+                                             {"gpu_collision",gpu}});
+    }
+    Json out(Json::Object{});
+    out["schema"]="cavity-packer-gpu-golden-test/v1";
+    out["cases_total"]=(int64_t)cases.size();
+    out["cases_checked"]=(int64_t)checked;
+    out["matched"]=(int64_t)matched;
+    out["unsupported"]=(int64_t)unsupported;
+    out["errors"]=(int64_t)errors;
+    out["failures"]=move(failures);
+    out["passed"]=failures.empty() && unsupported==0 && errors==0;
+    out["stats"]=JsonParser(gpu_validation::stats_json(false)).parse();
+    cout<<json_dump(out,2)<<"\n"<<flush;
+    return out["passed"].b()?0:1;
+}
+#endif
+
 int main(int argc,char**argv){
     CliOptions opts;
     try{opts=parse_cli(argc,argv);}catch(const exception&e){cerr<<e.what()<<"\n";return 2;}
     if(opts.help){print_help();return 0;}
+#ifdef PACKER_ENABLE_GPU_VALIDATION
+    if(opts.gpu_golden_test){
+        setenv("PACKER_GPU_MIN_BATCH_JOBS","1",1);
+        setenv("PACKER_GPU_MIN_BATCH_PAIRS","1",1);
+        std::string gpu_error;
+        if(!gpu_validation::initialize(gpu_error)){
+            cerr<<"GPU_INIT: "<<gpu_error<<"\n";
+            return 1;
+        }
+        return run_gpu_golden_test();
+    }
+    if(opts.gpu_validation){
+        std::string gpu_error;
+        if(!gpu_validation::initialize(gpu_error)){
+            cerr<<"GPU_INIT: "<<gpu_error<<"\n";
+            return 1;
+        }
+    }
+#else
+    if(opts.gpu_golden_test || opts.gpu_validation){
+        cerr<<"UNSUPPORTED: --gpu-validation/--gpu-golden-test require a build-gpu.sh binary\n";
+        return 3;
+    }
+#endif
     if(opts.selftest){
         Json r=run_selftests();int fails=0;for(auto&x:r.a())if(!x.at("passed").b())++fails;
         Json out(Json::Object{});out["schema"]="cavity-packer-selftest/v1";out["tests"]=r;out["failures"]=fails;out["passed"]=(fails==0);
@@ -4531,10 +4838,26 @@ int main(int argc,char**argv){
         fs::create_directories(outdir);
         Json raw=parse_json_file(opts.input);
         if(opts.three_face&&opts.face_tiling) throw runtime_error("INVALID: choose one face-search mode");
+        if(opts.internal_lns) {
+            if(!opts.face_tiling || !opts.contact_groups)
+                throw runtime_error("INVALID: --internal-lns requires --face-tiling --contact-groups");
+            if(!opts.resume.empty() || opts.convert_checkpoint ||
+               !opts.verify_layout.empty() || !opts.probe_seed.empty() ||
+               !opts.backtrack_seed.empty() || opts.hardest_first)
+                throw runtime_error("INVALID: --internal-lns requires a fresh search and cannot be combined with resume/convert/verify/probe/backtrack/hardest-first");
+            opts.improve_after_solution=true;
+        }
+        if(opts.improve_after_solution && (!opts.face_tiling || !opts.contact_groups))
+            throw runtime_error("INVALID: --improve-after-solution requires --face-tiling --contact-groups");
         if(opts.contact_events && (!opts.face_tiling || !opts.no_checkpoint || !opts.resume.empty() ||
            opts.convert_checkpoint || opts.hardest_first || !opts.probe_seed.empty() ||
            !opts.backtrack_seed.empty() || !opts.verify_layout.empty()))
-            throw runtime_error("INVALID: --contact-events requires an empty --face-tiling --no-checkpoint run");
+            throw runtime_error("INVALID: --contact-events requires a new --face-tiling --no-checkpoint run");
+        if(!opts.layout_seed.empty() &&
+           (!opts.face_tiling || !opts.contact_groups || !opts.resume.empty() ||
+            opts.convert_checkpoint || !opts.verify_layout.empty() || opts.hardest_first ||
+            !opts.probe_seed.empty() || !opts.backtrack_seed.empty()))
+            throw runtime_error("INVALID: --layout-seed requires --face-tiling --contact-groups and cannot be combined with resume/verify/probe/backtrack/hardest-first/convert");
         if(!opts.verify_layout.empty() && (!opts.face_tiling || !opts.resume.empty() || opts.convert_checkpoint))
             throw runtime_error("INVALID: --verify-layout requires --face-tiling and no checkpoint input");
         if(!opts.probe_seed.empty() &&
@@ -4561,7 +4884,7 @@ int main(int argc,char**argv){
         const bool any_hardest_first_sub=
             opts.hardest_first_seconds.has_value() || opts.hardest_first_top_k.has_value() ||
             opts.hardest_first_probe_candidates.has_value() || opts.hardest_first_batch.has_value() ||
-            opts.hardest_first_probe_seconds.has_value() || opts.hardest_first_max_trials_per_frame.has_value() ||
+            opts.hardest_first_max_trials_per_frame.has_value() ||
             opts.hardest_first_progress_every_sec.has_value() || opts.hardest_first_dynamic_branch_order ||
             !opts.hardest_first_seed.empty();
         if(any_hardest_first_sub && !opts.hardest_first)
@@ -4578,13 +4901,15 @@ int main(int argc,char**argv){
             throw runtime_error("INVALID: --hardest-first cannot combine --resume with --hardest-first-seed");
         if(opts.convert_checkpoint && (!opts.face_tiling || opts.resume.empty() || checkpointPath.empty()))
             throw runtime_error("INVALID: --convert-checkpoint requires --face-tiling, --resume and a checkpoint output");
-        if(opts.cavity_proof_ms && (!opts.face_tiling || !opts.largest_remaining_cavity_exact_prune ||
-                                    *opts.cavity_proof_ms<0))
-            throw runtime_error("INVALID: --cavity-proof-ms requires a nonnegative budget and --face-tiling --largest-remaining-cavity-exact-prune");
-        if((opts.cavity_metrics || opts.cavity_proof_audit || opts.cavity_line_localization ||
+        if((opts.cavity_metrics || opts.cavity_line_localization ||
             opts.cavity_source_prescreen) &&
            (!opts.face_tiling || !opts.largest_remaining_cavity_exact_prune))
-            throw runtime_error("INVALID: cavity metrics/audit/line-localization/source-prescreen require --face-tiling --largest-remaining-cavity-exact-prune");
+            throw runtime_error("INVALID: cavity metrics/line-localization/source-prescreen require --face-tiling --largest-remaining-cavity-exact-prune");
+        const auto mode_time=opts.probe_seconds ? opts.probe_seconds
+            : opts.backtrack_seconds ? opts.backtrack_seconds : opts.hardest_first_seconds;
+        if (mode_time && opts.time_sec)
+            throw runtime_error("INVALID: set the time budget once with --time or its mode-specific alias");
+        if (mode_time) opts.time_sec=mode_time;
         Problem pb=parse_problem(raw,opts.input,!(opts.three_face||opts.face_tiling));
         // The face-tiling Model reads these candidate-generation switches from
         // cfg.extra during construction, which happens inside run().  Apply the
@@ -4606,6 +4931,14 @@ int main(int argc,char**argv){
             pb.cfg.extra["contour_arc_candidate_min_radius_mm"]=*opts.contour_arc_candidate_min_radius;
         }
         if(opts.no_contour_circle_contacts)pb.cfg.extra["contour_circle_contacts"]=false;
+        if(opts.box_aabb_lookahead_prune)pb.cfg.extra["box_aabb_lookahead_prune"]=true;
+        if(opts.candidate_reuse_probe)pb.cfg.extra["candidate_reuse_probe"]=true;
+        if(opts.internal_lns)pb.cfg.extra["layout_graph_internal_lns"]=true;
+        // The input-config form of internal LNS also implies an ongoing
+        // improvement search; otherwise record_solution would stop after the
+        // seed incumbent by design.
+        if(pb.cfg.extra.at("layout_graph_internal_lns").b(false))
+            pb.cfg.extra["improve_after_solution"]=true;
         if(opts.face_tiling)return face_tiling::run(pb,opts,checkpointPath);
         if(opts.debug_profile)throw runtime_error("INVALID: --debug-profile requires --face-tiling");
         if(opts.local_rect_cover)throw runtime_error("INVALID: --local-rect-cover requires --face-tiling");
@@ -4613,6 +4946,10 @@ int main(int argc,char**argv){
         if(opts.largest_remaining_cavity_prune || opts.largest_remaining_cavity_shape_prune ||
            opts.largest_remaining_cavity_exact_prune)
             throw runtime_error("INVALID: largest remaining cavity pruning requires --face-tiling");
+        if(opts.box_aabb_lookahead_prune)
+            throw runtime_error("INVALID: --box-aabb-lookahead-prune requires --face-tiling");
+        if(opts.candidate_reuse_probe)
+            throw runtime_error("INVALID: --candidate-reuse-probe requires --face-tiling");
         if(!opts.defer_types.empty())throw runtime_error("INVALID: --defer-type requires --face-tiling");
         if(opts.three_face)return three_face::run(pb,opts,checkpointPath);
         if(!opts.ignore_types.empty()&&!opts.resume.empty())
@@ -4668,6 +5005,10 @@ int main(int argc,char**argv){
         }
         update_final_peak(run,visited,stats);
         Json result=make_result_json(pb,cfg,stats,run,run.accumulated_time_sec,checkpointPath,resumeInfo);
+#ifdef PACKER_ENABLE_GPU_VALIDATION
+        if(opts.gpu_validation)
+            result["gpu_validation"]=JsonParser(gpu_validation::stats_json(false)).parse();
+#endif
         write_text_atomic((fs::path(outdir)/"result.json").string(),json_dump(result,2));
         Json loc(Json::Object{});loc["schema"]="cavity-packer-local-states/v1";loc["local_states"]=result["local_states"];loc["statistics"]=result["statistics"];write_text_atomic((fs::path(outdir)/"local_states.json").string(),json_dump(loc,2));
         write_human_summary(pb,cfg,stats,run,run.accumulated_time_sec,outdir,checkpointPath,resumeInfo);

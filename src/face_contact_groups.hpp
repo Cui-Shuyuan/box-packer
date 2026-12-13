@@ -227,6 +227,7 @@ static constexpr double contact_epsilon=2e-6;
 struct Representative {
     Score score;
     Tile tile;
+    bool support_seeded=false;
 };
 
 using Support=pair<size_t,size_t>;

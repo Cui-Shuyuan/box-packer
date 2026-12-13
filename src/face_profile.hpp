@@ -31,6 +31,11 @@ enum class ProfilePhase : size_t {
     polygon_collision,
     horizontal_overlap,
     register_children,
+    candidate_generation,
+    feature_exposure,
+    slide_collision_sweep,
+    vertical_intervals,
+    candidate_dedup,
     count
 };
 
@@ -45,7 +50,10 @@ struct PhaseTotals {
         "cavity_screen_checks", "cavity_cell_membership", "cavity_origin_checks",
         "contact_index", "contact_pair_filtering",
         "equation_solving", "pose_construction_and_local_dedup", "fit_bounds_and_dispatch",
-        "exact_polygon_collision", "exact_horizontal_overlap", "register_children"
+        "exact_polygon_collision", "exact_horizontal_overlap", "register_children",
+        "candidate_generation_unattributed", "feature_exposure_checks",
+        "slide_trim_and_collision_sweep", "vertical_interval_solving",
+        "candidate_dedup"
     };
     static_assert(names.size()==static_cast<size_t>(ProfilePhase::count));
     array<uint64_t,names.size()> ns{}, entries{};

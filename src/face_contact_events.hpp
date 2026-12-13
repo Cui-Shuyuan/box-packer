@@ -267,21 +267,33 @@ static DistanceRange span_between(const Feature& a,const Feature& b) {
 }
 
 class Catalog {
-    mutable vector<int8_t> compatibility;
+    // Catalogs are shared across workers. Lazy compatibility memoization is
+    // therefore done with relaxed atomics; the result is monotone and writes
+    // are idempotent.
+    mutable unique_ptr<atomic<int8_t>[]> compatibility;
 
 public:
     struct Lock {
         size_t relation;
         Rotation turn;
     };
+    // Feature stores pointers into these owning primitive copies.  Keeping the
+    // copies inside Catalog makes cached catalogs independent of the caller's
+    // temporary fixed/moving vectors.
+    vector<ContactPrimitive> moving_storage,fixed_storage;
     vector<Feature> moving,fixed;
     vector<Relation> relations;
     vector<Lock> locks;
     vector<size_t> curved;
 
-    Catalog(const vector<ContactPrimitive>& local,const vector<ContactPrimitive>& obstacles) {
-        for (const auto& p : local) moving.push_back(describe(p));
-        for (const auto& p : obstacles) fixed.push_back(describe(p));
+    Catalog(const vector<ContactPrimitive>& local,const vector<ContactPrimitive>& obstacles,
+            bool axis_aligned_box=false) {
+        moving_storage=local;
+        fixed_storage=obstacles;
+        moving.reserve(moving_storage.size());
+        fixed.reserve(fixed_storage.size());
+        for (const auto& p : moving_storage) moving.push_back(describe(p));
+        for (const auto& p : fixed_storage) fixed.push_back(describe(p));
         for (size_t i=0;i<moving.size();++i) for (size_t j=0;j<fixed.size();++j) {
             const auto& m=moving[i];
             const auto& f=fixed[j];
@@ -289,6 +301,17 @@ public:
             if (r.kind==Kind::arc_arc && abs(r.signed_radius)<=geometric_epsilon) continue;
             const auto id=relations.size();
             relations.push_back(r);
+            if (axis_aligned_box) {
+                for (const auto& [c,s] : box_planar_headings) {
+                    const Rotation turn{c,s};
+                    const Vec2 normal=turn.apply(m.line->normal);
+                    // A box corner may touch an oblique line without rotating the box.
+                    const bool can_touch=f.line ? dot2(normal,f.line->normal)<0.
+                                                : within_arc(f,normal*(-f.side));
+                    if (can_touch) locks.push_back({id,turn});
+                }
+                continue;
+            }
             if (r.kind==Kind::line_line) {
                 locks.push_back({id,align(m.line->normal,f.line->normal*-1.)});
                 continue;
@@ -303,21 +326,42 @@ public:
                     locks.push_back({id,align(m.line->normal,Vec2{cos(a),sin(a)}*(-f.side))});
             }
         }
-        if (relations.size()<=1024) compatibility.resize(relations.size()*relations.size(),-1);
+        if (relations.size()<=1024) {
+            const size_t count=relations.size()*relations.size();
+            compatibility=make_unique<atomic<int8_t>[]>(count);
+            for (size_t i=0;i<count;++i) compatibility[i].store(-1,memory_order_relaxed);
+        }
     }
 
     bool compatible(size_t i,size_t j) const {
         if (i>j) swap(i,j);
-        int8_t* cached=compatibility.empty() ? nullptr : &compatibility[i*relations.size()+j];
-        if (cached && *cached>=0) return *cached;
+        atomic<int8_t>* cached=compatibility ? &compatibility[i*relations.size()+j] : nullptr;
+        if (cached) {
+            const int8_t value=cached->load(memory_order_relaxed);
+            if (value>=0) return value;
+        }
         const auto& a=relations[i];
         const auto& b=relations[j];
         if (a.fixed==b.fixed) return false;
         const auto first=span_between(moving[a.moving],moving[b.moving]);
         const auto second=span_between(fixed[a.fixed],fixed[b.fixed]);
         const bool result=min(first.hi,second.hi)+2e-6>=max(first.lo,second.lo);
-        if (cached) *cached=result;
+        if (cached) cached->store(result,memory_order_relaxed);
         return result;
+    }
+
+    size_t estimated_bytes() const {
+        size_t bytes=sizeof(*this);
+        bytes+=moving_storage.capacity()*sizeof(ContactPrimitive);
+        bytes+=fixed_storage.capacity()*sizeof(ContactPrimitive);
+        bytes+=moving.capacity()*sizeof(Feature);
+        bytes+=fixed.capacity()*sizeof(Feature);
+        bytes+=relations.capacity()*sizeof(Relation);
+        bytes+=locks.capacity()*sizeof(Lock);
+        bytes+=curved.capacity()*sizeof(size_t);
+        if (compatibility && relations.size()<=1024)
+            bytes+=relations.size()*relations.size()*sizeof(atomic<int8_t>);
+        return bytes;
     }
 
     bool shares_moving_center(size_t i,size_t j) const {

@@ -155,7 +155,6 @@ static int run(const string& shader,const string& input,const string& checkpoint
     const auto problem=parse_problem(parse_json_file(input),input,false);
     Model model(problem,true,true);
     model.enable_cavity_exact_prune();
-    model.cavity_proof_ms=150;
     const auto setup=Clock::now();
     Compute gpu(shader);
     const double setup_ms=elapsed(setup);

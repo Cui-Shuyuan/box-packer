@@ -1,9 +1,19 @@
+# Build and runtime outputs
 /.build-tmp/
 /bin/
 /runs/*
 !/runs/multiscale-fidelity-50/
 /runs/multiscale-fidelity-50/*
 !/runs/multiscale-fidelity-50/input_fidelity50_primitives15_solver.json
+
+# Archived experiment history is intentionally kept out of git
+/archive/
+
+# Local caches and editor/compiler byproducts
 __pycache__/
 *.py[cod]
 *.bak-*
+*.orig
+*~
+.vscode/
+.idea/

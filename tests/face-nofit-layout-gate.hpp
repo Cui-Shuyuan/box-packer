@@ -2091,7 +2091,6 @@ static int layout_gate(const string& shader,const string& input,const string& ch
     const auto problem=parse_problem(parse_json_file(input),input,false);
     Model model(problem,true,true);
     model.enable_cavity_exact_prune();
-    model.cavity_proof_ms=150;
     collect(model,checkpoint);
     Compute gpu(shader);
     {
@@ -2105,7 +2104,6 @@ static int layout_gate(const string& shader,const string& input,const string& ch
         verify_cavity_line_localization_fixture(
             fixture_context,&options.localization_cache);
     }
-    model.cavity_proof_ms=milliseconds;
     context.debug=debug;
     for (const auto& warning : options.warnings)
         gate_log(context,"gate option warning: %s",warning.c_str());
@@ -2134,7 +2132,7 @@ static int layout_gate(const string& shader,const string& input,const string& ch
                      device ? "gpu" : "cpu",milliseconds);
             const bool retain=model.has_geometric_cavity_room(
                 sample.type,sample.layout,
-                chrono::steady_clock::time_point::max(),nullptr,nullptr,
+                search_deadline_after(start,milliseconds/1000.),nullptr,nullptr,
                 device ? &backend : nullptr);
             context.device=nullptr;
             const double time=elapsed(start);

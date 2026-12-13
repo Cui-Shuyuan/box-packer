@@ -356,7 +356,7 @@ static void test_geometric_candidates() {
     auto enumerate=[&](const Layout& placed,CavityMemo* cache) {
         const auto no_deadline=chrono::steady_clock::time_point::max();
         uint64_t equations=0;
-        return model.placements(placed,equations,no_deadline,nullptr,nullptr,false,nullptr,no_deadline,cache);
+        return model.placements(placed,equations,no_deadline,nullptr,nullptr,false,nullptr,cache);
     };
     const auto first=enumerate(sibling(8,8),&memo);
     const auto hits=memo.stats.prefix_hits;
@@ -395,7 +395,7 @@ static void test_empty_yaw_reuse() {
         PlacementCursor cursor;
         cursor.single_type=true;
         cursor.after[0]=model.part_priority[plug];
-        return model.placements(placed,equations,limit,nullptr,nullptr,false,&cursor,limit,cache);
+        return model.placements(placed,equations,limit,nullptr,nullptr,false,&cursor,cache);
     };
     CavityMemo memo;
     check(enumerate(below(4.01),&memo).empty(),"box unexpectedly fit through solid plug");
@@ -433,7 +433,7 @@ static void test_nominal_horizontal_roles() {
         PlacementCursor cursor;
         cursor.single_type=true;
         cursor.after[0]=selected.part_priority[payload];
-        return selected.placements(placed,equations,limit,nullptr,nullptr,false,&cursor,limit,cache);
+        return selected.placements(placed,equations,limit,nullptr,nullptr,false,&cursor,cache);
     };
     const auto middle=shelf(9,9);
     const auto corner=shelf(0,0);
@@ -480,7 +480,7 @@ static int compare_constraints(const Problem& problem,const Json& seed) {
         cursor.after[0]=model.part_priority[type];
         const auto start=chrono::steady_clock::now();
         const auto deadline=start+chrono::seconds(8);
-        out.placements=model.placements(prior,out.equations,deadline,nullptr,nullptr,false,&cursor,deadline,&memo);
+        out.placements=model.placements(prior,out.equations,deadline,nullptr,nullptr,false,&cursor,&memo);
         out.seconds=chrono::duration<double>(chrono::steady_clock::now()-start).count();
         return pair{move(out),cursor.finished};
     };
