@@ -1331,18 +1331,11 @@ static RotationCanonicalHash canonical_rotation_layout_hash(const Layout& layout
         hash^=hash>>29;
     };
     auto transform_for_rotation=[&](const Poly& in,int quarter_turns) {
-        Poly out=in;
-        if (quarter_turns==0) return out;
-        const double cx=width*.5,cy=depth*.5;
-        auto turn=[&](Vec2& q) {
-            const double dx=q.x-cx,dy=q.y-cy;
-            if (quarter_turns==1) q={cx-dy,cy+dx};
-            else if (quarter_turns==2) q={cx-dx,cy-dy};
-            else q={cx+dy,cy-dx};
-        };
-        for (auto& q : out.outer) turn(q);
-        for (auto& hole : out.holes) for (auto& q : hole) turn(q);
-        return out;
+        if (quarter_turns==0) return in;
+        const Vec2 center{width*.5,depth*.5};
+        if (quarter_turns==1) return rotate_poly_about(in,center,0.,1.);
+        if (quarter_turns==2) return rotate_poly_about(in,center,-1.,0.);
+        return rotate_poly_about(in,center,0.,-1.);
     };
     const bool square=fabs(width-depth)<=geometric_epsilon;
     const int rotation_count=square ? 4 : 2;
@@ -1869,7 +1862,10 @@ struct Model {
         if (!(face_limit>=0 && face_limit<=100000 && floor(face_limit)==face_limit))
             throw runtime_error("INVALID: max_anchor_faces_per_part must be a nonnegative integer");
         max_anchor_faces=static_cast<size_t>(face_limit);
-        use_contour_features=p.cfg.extra.at("use_contour_features").b(false);
+        // The curve/line profile is authoritative now. Use its analytic
+        // primitives for candidate contacts for every profile, not only when
+        // the legacy --use-contour-features flag is present.
+        use_contour_features=true;
         {
             const double requested_catalog_cache=
                 p.cfg.extra.at("layout_graph_catalog_cache_capacity").n(512.0);
@@ -2059,13 +2055,19 @@ struct Model {
                         options.back().contour_features=
                             make_shared<const ContourFeatureSet>(shape.contour_features);
                     if (can_flip && !rotational_circle) {
-                        Poly flipped=poly;
-                        auto reflect=[](auto& ring) {
-                            for (auto& q : ring) q.x=-q.x;
-                            reverse(ring.begin(),ring.end());
-                        };
-                        reflect(flipped.outer);
-                        for (auto& hole : flipped.holes) reflect(hole);
+                        Poly flipped;
+                        if (poly.curve)
+                            flipped=make_poly_from_curve(curve_geom::mirror_x_profile(*poly.curve),
+                                                         g_curve_mesh_tolerance_mm);
+                        else {
+                            flipped=poly;
+                            auto reflect=[](auto& ring) {
+                                for (auto& q : ring) q.x=-q.x;
+                                reverse(ring.begin(),ring.end());
+                            };
+                            reflect(flipped.outer);
+                            for (auto& hole : flipped.holes) reflect(hole);
+                        }
                         Form back{move(flipped),shape.height};
                         if (use_contour_features && shape.contour_features.present)
                             back.contour_features=make_shared<const ContourFeatureSet>(
@@ -3001,10 +3003,8 @@ struct Model {
                             }
                         }
                         if(blocked) continue;
-                        Poly world=rotated;
+                        Poly world=translate_poly(rotated,{x-rlox,y-rloy});
                         const Vec2 origin{x-rlox,y-rloy};
-                        for(auto& p:world.outer)p=p+origin;
-                        for(auto& hole:world.holes)for(auto& p:hole)p=p+origin;
                         Tile tile(type,move(world),z,form.height);
                         tile.exact_key=make_shared<const HashedTileKey>(tile_key(tile,tile.poly()));
                         tile.has_profile_pose=true;
@@ -3205,11 +3205,7 @@ struct Model {
     }
 
     static Poly rotate(const Poly& poly, double c, double s) {
-        Poly out=poly;
-        auto turn=[&](Vec2& q) { q={c*q.x-s*q.y,s*q.x+c*q.y}; };
-        for (auto& q : out.outer) turn(q);
-        for (auto& hole : out.holes) for (auto& q : hole) turn(q);
-        return out;
+        return rotate_poly(poly,c,s);
     }
 
     vector<SideFace> anchor_faces(const Poly& poly, bool fitted=false) const {
@@ -3714,7 +3710,7 @@ struct Model {
             {"arc_tangent_samples",static_cast<int64_t>(contour_arc_tangent_samples)},
             {"circle_tangent_samples",static_cast<int64_t>(contour_circle_tangent_samples)},
             {"circle_contact_equations",contour_circle_contacts},
-            {"collision_geometry","original outer/holes"}
+            {"collision_geometry","authoritative line/arc CurveProfile; point rings are derived acceleration data"}
         });
     }
 
@@ -3922,15 +3918,16 @@ struct Model {
 #endif
                 ProfileScope collision(profile,ProfilePhase::polygon_collision);
                 bool collision_found=false,need_exact=true;
-                if (complex && polynomial_collision) {
+                const bool curved_pair=(tile.poly().curve && tile.poly().curve->has_arcs()) ||
+                                       (placed.poly().curve && placed.poly().curve->has_arcs());
+                if (complex && polynomial_collision && !curved_pair) {
                     if (auto proof=polynomial_collision_check(tile,placed); proof.has_value()) {
                         collision_found=*proof;
                         need_exact=false;
                     }
                 }
                 if (need_exact)
-                    collision_found=complex ? sweep::overlap(tile.poly(),placed.poly()) :
-                                             convex_overlap(tile.poly(),placed.poly());
+                    collision_found=sweep::overlap(tile.poly(),placed.poly());
                 if (collision_found) {
                     if (diagnostics) diagnostics->bump(PlacementRejectReason::FitCollision);
                     return false;
@@ -3942,7 +3939,7 @@ struct Model {
             if (!supported && horizontal_contact) {
                 saw_horizontal_contact=true;
                 ProfileScope horizontal(profile,ProfilePhase::horizontal_overlap);
-                const double covered=complex ? sweep::shared_area(tile.poly(),placed.poly()) : shared_area(tile.poly(),placed.poly());
+                const double covered=sweep::shared_area(tile.poly(),placed.poly());
                 const bool enough=(!enforce_horizontal_support || covered>geometric_epsilon) &&
                     covered+geometric_epsilon>=support_ratio*poly_area_abs(tile.poly());
                 if (enough) supported=true;
@@ -4123,7 +4120,6 @@ struct Model {
             normal_lo=min(normal_lo,across);
             normal_hi=max(normal_hi,across);
         }
-        optional<sweep::Sections> moving;
         vector<Interval> blocked;
         for (const auto& placed : prior) {
             if (min(z+height,placed.top())-max(z,placed.z)<=geometric_epsilon ||
@@ -4132,19 +4128,15 @@ struct Model {
             const double center=dot2(normal,mid),radius=abs(normal.x)*half.x+abs(normal.y)*half.y;
             if (center+radius<normal_lo-geometric_epsilon || center-radius>normal_hi+geometric_epsilon)
                 continue;
-            if (!moving) moving.emplace(shape,slide.direction,slide.offset);
-            sweep::Sections obstacle(placed.poly(),slide.direction,{0.,0.});
-            const bool entirely_blocked=sweep::for_span_pairs(*moving,obstacle,
-                [&](const sweep::Span& a,const sweep::Span& b,double slab_height) {
-                    if (slab_height<=2.*guard) return false;
-                    const auto ban=sweep::forbidden(a,b);
-                    const double lo=ban.first+guard,hi=ban.second-guard;
-                    if (lo<slide.range.first && hi>slide.range.second) return true;
-                    if ((guard==0. || lo<hi) && lo<slide.range.second && hi>slide.range.first)
-                        blocked.emplace_back(lo,hi);
-                    return false;
-                });
-            if (entirely_blocked) return {};
+            auto hits=curve_geom::collision_intervals_along(
+                effective_curve(shape),effective_curve(placed.poly()),
+                slide.direction,slide.offset,slide.range.first,slide.range.second);
+            for (auto r : hits) {
+                if (guard>0.0) { r.lo-=guard; r.hi+=guard; }
+                r.lo=max(r.lo,slide.range.first);
+                r.hi=min(r.hi,slide.range.second);
+                if (r.hi>r.lo+geometric_epsilon) blocked.push_back({r.lo,r.hi});
+            }
         }
         vector<Interval> free;
         auto [start,end]=slide.range;
@@ -4168,8 +4160,10 @@ struct Model {
         for (const auto& placed : prior) {
             if (z<placed.top()-geometric_epsilon || z-placed.top()>contact_tol+geometric_epsilon ||
                 poly_area_abs(placed.poly())+geometric_epsilon<area) continue;
-            auto covered=sweep::covered_support(shape,placed.poly(),slide.direction,slide.offset,slide.range,area);
-            supported.insert(supported.end(),covered.begin(),covered.end());
+            auto covered=curve_geom::supported_intervals_along(
+                effective_curve(shape),effective_curve(placed.poly()),
+                slide.direction,slide.offset,slide.range.first,slide.range.second,area);
+            for (const auto& r : covered) supported.push_back({r.lo,r.hi});
         }
         auto support=sweep::merge(move(supported),true);
         vector<Interval> result;
@@ -4896,9 +4890,7 @@ struct Model {
                             if (!fresh) return reuse(seen->second);
                             remembered=&seen->second;
                         }
-                        Poly world=rotated;
-                        for (Vec2& q : world.outer) q=q+origin;
-                        for (auto& hole : world.holes) for (Vec2& q : hole) q=q+origin;
+                        Poly world=translate_poly(rotated,origin);
                         Tile tile{type,move(world),z,form.height,third_gap,preferred,side_score};
                         tile.has_profile_pose=true;
                         tile.profile_form_index=fi;
@@ -5608,6 +5600,8 @@ struct Model {
             for (Vec2 q : t.poly().outer) points.push_back(Json::Array{q.x,q.y});
             Json entry=Json::Object{{"type_id",input.parts[t.type].id},{"outer_mm",move(points)},
                 {"z_mm",t.z},{"height_mm",t.height}};
+            if (t.poly().curve)
+                entry["curve_profile"]=curve_profile_to_json(*t.poly().curve);
             if (!t.poly().holes.empty()) {
                 Json holes(Json::Array{});
                 for (const auto& ring : t.poly().holes) {
@@ -5637,12 +5631,27 @@ struct Model {
             return p.id==item.at("type_id").s();
         });
         if (type==input.parts.end()) throw runtime_error("CHECKPOINT: unknown face-tiling type");
-        Poly poly{read_points(item.at("outer_mm"),"checkpoint outline"),{}};
-        ensure_winding(poly.outer,true);
-        for (const auto& ring : item.at("holes_mm").a()) {
-            auto hole=read_points(ring,"checkpoint hole");
-            ensure_winding(hole,false);
-            poly.holes.push_back(move(hole));
+        Poly poly;
+        if (item.at("curve_profile").is_obj()) {
+            curve_geom::Profile profile;
+            string why;
+            if (!curve_profile_from_json(item.at("curve_profile"),profile,why))
+                throw runtime_error("CHECKPOINT: invalid curve profile: "+why);
+            poly=make_poly_from_curve(profile,g_curve_mesh_tolerance_mm);
+        } else {
+            // Legacy checkpoints stored only a derived point outline. Rebuild
+            // the curve model as explicit line edges.
+            vector<Vec2> outer=read_points(item.at("outer_mm"),"checkpoint outline");
+            ensure_winding(outer,true);
+            vector<vector<Vec2>> holes;
+            for (const auto& ring : item.at("holes_mm").a()) {
+                auto hole=read_points(ring,"checkpoint hole");
+                ensure_winding(hole,false);
+                holes.push_back(move(hole));
+            }
+            auto profile=curve_geom::profile_from_point_rings(outer,holes);
+            curve_geom::normalize_profile_winding(profile);
+            poly=make_poly_from_curve(profile,g_curve_mesh_tolerance_mm);
         }
         Tile tile{static_cast<size_t>(type-input.parts.begin()),move(poly),
             item.at("z_mm").n(0),item.at("height_mm").n(layered ? -1 : thickness),
@@ -5759,9 +5768,8 @@ static int verify_layout(const Model& model,const CliOptions& opts) {
             throw runtime_error("INVALID: nonfinite reference coordinate for "+id);
         const auto& form=model.shapes[type][static_cast<size_t>(form_index)];
         const double angle=remainder(degrees,360.)*PI/180.;
-        Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
-        for (Vec2& point : world.outer) point=point+origin;
-        for (auto& hole : world.holes) for (Vec2& point : hole) point=point+origin;
+        Poly rotated=Model::rotate(form.poly,cos(angle),sin(angle));
+        Poly world=translate_poly(rotated,origin);
         Tile tile(type,move(world),z,form.height);
         tile.exact_key=make_shared<const HashedTileKey>(tile_key(tile,tile.poly()));
         if (!model.fits(tile,placed))
@@ -5826,9 +5834,8 @@ static Layout load_partial_seed_layout(const Model& model,const string& path,
                 throw runtime_error("INVALID: "+where+" height_mm does not match the input geometry");
         }
         const double angle=remainder(degrees,360.)*PI/180.;
-        Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
-        for (Vec2& point : world.outer) point=point+origin;
-        for (auto& hole : world.holes) for (Vec2& point : hole) point=point+origin;
+        Poly rotated=Model::rotate(form.poly,cos(angle),sin(angle));
+        Poly world=translate_poly(rotated,origin);
         if (row.has("outer_mm")) {
             const auto& supplied=row.at("outer_mm");
             if (!supplied.is_arr() || supplied.a().size()!=world.outer.size())
@@ -5925,9 +5932,8 @@ static Layout decode_layout_poses_json(const Model& model,const Json& placements
             throw runtime_error("CHECKPOINT: nonfinite coordinate for "+id+" in "+where);
         const auto& form=model.shapes[type][static_cast<size_t>(form_index)];
         const double angle=remainder(degrees,360.)*PI/180.;
-        Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
-        for (Vec2& point : world.outer) point=point+origin;
-        for (auto& hole : world.holes) for (Vec2& point : hole) point=point+origin;
+        Poly rotated=Model::rotate(form.poly,cos(angle),sin(angle));
+        Poly world=translate_poly(rotated,origin);
         Tile tile(type,move(world),z,form.height);
         tile.exact_key=make_shared<const HashedTileKey>(tile_key(tile,tile.poly()));
         tile.has_profile_pose=true;
@@ -7393,10 +7399,9 @@ static int hardest_first_branching_search(Model& model,const Problem& pb,const C
             const size_t fi=static_cast<size_t>(form_index);
             const auto& form=model.shapes[type][fi];
             const double angle=remainder(degrees,360.0)*PI/180.0;
-            Poly world=Model::rotate(form.poly,cos(angle),sin(angle));
+            Poly rotated=Model::rotate(form.poly,cos(angle),sin(angle));
             const Vec2 origin{position[0].n(),position[1].n()};
-            for (Vec2& q : world.outer) q=q+origin;
-            for (auto& hole : world.holes) for (Vec2& q : hole) q=q+origin;
+            Poly world=translate_poly(rotated,origin);
             tile=Tile(type,move(world),z,row.at("height_mm").n(form.height),
                 row.at("third_face_gap_mm").is_num() ? optional<double>(row.at("third_face_gap_mm").n()) : nullopt,
                 static_cast<int>(row.at("preferred_side_contacts").n(0)),
@@ -9190,6 +9195,7 @@ static int hardest_first_context_switch_search(Model& model,const Problem& pb,co
             fabs(model.width-model.depth)<=geometric_epsilon ?
                 "rotation_0_90_180_270_square" : "rotation_0_180_rectangle"},
         {"use_contour_features",model.use_contour_features},
+        {"curve_geometry",curve_geometry_stats(model.input)},
         {"contour_anchor_min_length_mm",model.contour_anchor_min_length_mm},
         {"contour_arc_candidate_min_length_mm",model.contour_arc_candidate_min_length_mm},
         {"contour_arc_candidate_min_radius_mm",model.contour_arc_candidate_min_radius_mm},
@@ -9197,7 +9203,7 @@ static int hardest_first_context_switch_search(Model& model,const Problem& pb,co
         {"contour_circle_tangent_samples",static_cast<int64_t>(model.contour_circle_tangent_samples)},
         {"contour_circle_contact_equations",model.contour_circle_contacts},
         {"contour_feature_metrics",model.contour_feature_stats()},
-        {"collision_geometry_source","original outer/holes; contour features are candidate hints only"},
+        {"collision_geometry_source","authoritative line/arc CurveProfile; derived point rings are acceleration only"},
         {"global_run_wall_limit_sec",unlimited?0.0:requested_seconds},
         {"global_run_limit_semantics","whole-run stop only; it does not classify a candidate/type as exhausted"}
     });
@@ -9249,7 +9255,28 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
     if (!opts.ignore_types.empty() || opts.reuse_adjusted_checkpoint)
         throw runtime_error("UNSUPPORTED: face-tiling requires the same complete input");
     Model model(pb,opts.local_rect_cover,opts.cavity_constraints,opts.contact_groups);
+    bool has_arc_profiles=false;
+    for (const auto& forms : model.shapes)
+        for (const auto& form : forms)
+            if (form.poly.curve && form.poly.curve->has_arcs()) has_arc_profiles=true;
+    if (has_arc_profiles) {
+        // These optional backends still use monotone polygon sections. Reject
+        // them for arc profiles rather than silently mixing representations.
+        if (opts.largest_remaining_cavity_exact_prune)
+            throw runtime_error("UNSUPPORTED: exact no-fit cavity pruning has not yet been ported to circular-arc profiles; disable --largest-remaining-cavity-exact-prune");
+        if (opts.box_aabb_lookahead_prune)
+            throw runtime_error("UNSUPPORTED: box AABB lookahead pruning is line-only; disable --box-aabb-lookahead-prune for circular-arc profiles");
+        // Polynomial collision profiles are polygon-based acceleration. Exact
+        // curve collision remains active, so simply disable the redundant path.
+        model.polynomial_collision=false;
+    }
 #ifdef PACKER_ENABLE_GPU_VALIDATION
+    if (opts.gpu_validation) {
+        for (const auto& forms : model.shapes)
+            for (const auto& form : forms)
+                if (form.poly.curve && form.poly.curve->has_arcs())
+                    throw runtime_error("UNSUPPORTED: GPU validation currently supports line-only profiles; circular-arc profiles use the exact CPU curve kernel");
+    }
     model.gpu_validation_enabled=opts.gpu_validation;
 #endif
     vector<StaticTypeInfo> contact_group_difficulty;
@@ -9663,8 +9690,9 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
         {"contour_arc_tangent_samples",static_cast<int64_t>(model.contour_arc_tangent_samples)},
         {"contour_circle_tangent_samples",static_cast<int64_t>(model.contour_circle_tangent_samples)},
         {"contour_circle_contact_equations",model.contour_circle_contacts},
+        {"curve_geometry",curve_geometry_stats(model.input)},
         {"contour_feature_metrics",model.contour_feature_stats()},
-        {"collision_geometry_source","original outer/holes; contour features are candidate hints only"},
+        {"collision_geometry_source","authoritative line/arc CurveProfile; derived point rings are acceleration only"},
         {"exact_concave_and_hole_geometry",true},
         {"polynomial_collision",model.polynomial_collision_stats()},
         {"cavity_metrics",model.cavity_metrics_stats()},

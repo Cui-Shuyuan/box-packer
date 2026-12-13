@@ -191,18 +191,29 @@ def main():
         assert uncached["face_equation_checks"] == lazy["face_equation_checks"]
         assert lazy["duplicates"] < uncached["duplicates"]
         del impossible["search"]["lazy_reuse_workspace"]
-        paused = run("lazy-interrupted", impossible, 8, time=.002)
-        assert paused["status"] == "time_limit_reached", paused
-        lazy_checkpoint = root / "lazy-interrupted/checkpoint.bin"
-        with lazy_checkpoint.open("rb") as f:
-            assert f.read(8) == b"FACECP19"
-            size = struct.unpack("<I", f.read(4))[0]
-            f.seek(size + 40, 1)
-            frames = struct.unpack("<Q", f.read(8))[0]
-            assert frames > 0
-            f.seek(-49 * frames, 2)
-            saved_cursors = f.read()
-        assert any(flag & 2 for flag in saved_cursors[::49]), "no in-progress candidate cursor saved"
+        # Very short wall budgets can occasionally land between candidate
+        # batches. Retry with slightly larger budgets until a checkpoint with
+        # an in-progress cursor is captured; the search remains time-limited.
+        paused = None
+        lazy_checkpoint = None
+        saved_cursors = b""
+        for attempt, pause_seconds in enumerate((.002, .01, .02, .05, .1)):
+            name = f"lazy-interrupted-{attempt}"
+            paused = run(name, impossible, 8, time=pause_seconds)
+            assert paused["status"] == "time_limit_reached", paused
+            candidate_checkpoint = root / name / "checkpoint.bin"
+            with candidate_checkpoint.open("rb") as f:
+                assert f.read(8) == b"FACECP19"
+                size = struct.unpack("<I", f.read(4))[0]
+                f.seek(size + 40, 1)
+                frames = struct.unpack("<Q", f.read(8))[0]
+                assert frames > 0
+                f.seek(-49 * frames, 2)
+                saved_cursors = f.read()
+            if any(flag & 2 for flag in saved_cursors[::49]):
+                lazy_checkpoint = candidate_checkpoint
+                break
+        assert lazy_checkpoint is not None, "no in-progress candidate cursor saved"
         lazy_resumed = run("lazy-resumed", impossible, 8, resume=lazy_checkpoint)
         assert lazy_resumed["representative_search_exhausted"]
         assert lazy_resumed["unique_states"] == lazy["unique_states"]

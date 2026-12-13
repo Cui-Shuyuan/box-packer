@@ -85,6 +85,8 @@ static Range forbidden(const Span& a,const Span& b) {
 }
 
 static bool overlap(const Poly& a,const Poly& b) {
+    if (a.curve || b.curve)
+        return curve_geom::profiles_overlap(effective_curve(a),effective_curve(b),1e-8);
     if (!bbox_overlap2(a,b,0)) return false;
     return for_span_pairs(a,b,{1,0},{0,0},[](const Span& u,const Span& v,double) {
         const auto [lo,hi]=forbidden(u,v);
@@ -100,6 +102,8 @@ static long double positive_integral(long double a,long double b) {
 }
 
 static double shared_area(const Poly& a,const Poly& b) {
+    if (a.curve || b.curve)
+        return curve_geom::shared_area(effective_curve(a),effective_curve(b),1e-8);
     if (!bbox_overlap2(a,b,0)) return 0;
     long double area=0;
     for_span_pairs(a,b,{1,0},{0,0},[&](const Span& u,const Span& v,double height) {

@@ -6,6 +6,8 @@ cd "$ROOT"
 mkdir -p .build-tmp
 python3 tests/layout-graph-index.py
 python3 tests/height-interval.py
+python3 tests/curve-geometry.py
+python3 tests/curve-cli.py "$BIN"
 python3 tests/face-layout-graph-v2.py "$BIN"
 python3 tests/face-layout-graph.py "$BIN"
 python3 tests/layout-seed.py "$BIN"

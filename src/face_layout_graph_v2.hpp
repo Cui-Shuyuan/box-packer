@@ -356,8 +356,7 @@ static Tile cold_tile_materialize(const ColdTile& cold,const Model* model) {
         const auto& form=model->shapes[type][cold.profile_form_index];
         poly=Model::rotate(form.poly,cold.profile_c,cold.profile_s);
         const Vec2 origin{cold.profile_origin_x,cold.profile_origin_y};
-        for(auto& q : poly.outer) q=q+origin;
-        for(auto& hole : poly.holes) for(auto& q : hole) q=q+origin;
+        poly=translate_poly(poly,origin);
         rebuilt_from_profile=true;
     }
     if(!rebuilt_from_profile) poly=compact_tile_poly_from_key(values);
@@ -386,8 +385,7 @@ static bool cold_geometry_reconstructs_exactly(
     Poly rebuilt=Model::rotate(
         model.shapes[type][form].poly,compact.profile_c,compact.profile_s);
     const Vec2 origin{compact.profile_origin_x,compact.profile_origin_y};
-    for(auto& q : rebuilt.outer) q=q+origin;
-    for(auto& hole : rebuilt.holes) for(auto& q : hole) q=q+origin;
+    rebuilt=translate_poly(rebuilt,origin);
     return tile_poly_exactly_equal(rebuilt,*compact.geometry);
 }
 
@@ -403,8 +401,7 @@ static Tile compact_pending_candidate_materialize(
     Poly world=Model::rotate(
         source.poly,compact.profile_c,compact.profile_s);
     const Vec2 origin{compact.profile_origin_x,compact.profile_origin_y};
-    for(auto& q : world.outer) q=q+origin;
-    for(auto& hole : world.holes) for(auto& q : hole) q=q+origin;
+    world=translate_poly(world,origin);
     Tile tile(type,move(world),compact.z,source.height,
         (compact.flags&2u)?optional<double>(compact.third_gap):nullopt,
         compact.preferred_side_contacts,compact.side_overlap_score);

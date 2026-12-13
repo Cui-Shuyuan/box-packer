@@ -77,9 +77,7 @@ vector<Tile> face_first_floor_placements(size_t type,WorkerProfile* profile,
                 !strip_wide_enough(high-low)) continue;
             for (const double endpoint : {low,high}) {
                 const Vec2 origin=normal*(wall_position-n_hi)+tangent*endpoint;
-                Poly placed=rotated;
-                for (auto& point : placed.outer) point=point+origin;
-                for (auto& hole : placed.holes) for (auto& point : hole) point=point+origin;
+                Poly placed=translate_poly(rotated,origin);
                 Tile tile(type,move(placed),0.,form.height);
                 tile.has_profile_pose=true;
                 tile.profile_form_index=fi;
@@ -593,9 +591,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         if (!accepted_pose_keys.insert(pose_key).second) return;
                     }
                 }
-                Poly poly=rotate(form.poly,turn.c,turn.s);
-                for (auto& point : poly.outer) point=point+origin;
-                for (auto& hole : poly.holes) for (auto& point : hole) point=point+origin;
+                Poly poly=translate_poly(rotate(form.poly,turn.c,turn.s),origin);
                 Tile tile(type,move(poly),z,form.height);
                 tile.has_profile_pose=true;
                 tile.profile_form_index=fi;
@@ -1048,9 +1044,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         for (const auto& lower : prior) {
                             if (abs(z-lower.top())>geometric_epsilon ||
                                 poly_area_abs(lower.poly())+geometric_epsilon<required) continue;
-                            auto ranges=sweep::covered_support(shape,lower.poly(),slide.direction,
-                                                               slide.offset,slide.range,required);
-                            for (auto [lo,hi] : ranges) supported.emplace_back(lo-margin,hi+margin);
+                            auto ranges=curve_geom::supported_intervals_along(
+                                effective_curve(shape),effective_curve(lower.poly()),
+                                slide.direction,slide.offset,slide.range.first,slide.range.second,required);
+                            for (const auto& range : ranges)
+                                supported.emplace_back(range.lo-margin,range.hi+margin);
                         }
                         free=intersect_ranges(free,sweep::merge(move(supported),true));
                     }
@@ -1463,10 +1461,15 @@ vector<Tile> placements_from_contact_events(const Layout& prior,uint64_t& equati
                         free=collision_free_ranges(shape,slide,z,form.height,prior);
                     }
                     if (free->empty()) break;
-                    auto supported=support ?
-                        sweep::covered_support(shape,prior[support-1].poly(),slide.direction,
-                                               slide.offset,slide.range,required) :
-                        vector<Interval>{slide.range};
+                    vector<Interval> supported;
+                    if (support) {
+                        auto ranges=curve_geom::supported_intervals_along(
+                            effective_curve(shape),effective_curve(prior[support-1].poly()),
+                            slide.direction,slide.offset,slide.range.first,slide.range.second,required);
+                        for (const auto& range : ranges) supported.emplace_back(range.lo,range.hi);
+                    } else {
+                        supported.push_back(slide.range);
+                    }
                     expected_support=support;
                     for (const auto& [a,b] : *free) for (const auto& [c,d] : supported) {
                         const double lo=max(a,c),hi=min(b,d);

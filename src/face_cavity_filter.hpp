@@ -25,47 +25,45 @@ static constexpr double margin=1e-5;
 // their horizontal spans to obtain an inner cover of rectangles. Holes stay
 // open. The inner cover can prove collisions but leaves uncertain cases alone.
 static vector<Window> inner_rectangles(const Poly& polygon, Window bounds) {
+    // Conservative inscribed-rectangle cover from the authoritative curve
+    // profile. Each strip intersects horizontal intervals sampled inside the
+    // strip; because every sampled interval lies inside the curved region, the
+    // resulting rectangle is inside the region even when the sampling is coarse.
     constexpr int strip_count=8;
-    vector<double> levels{bounds.lo.y,bounds.hi.y};
+    constexpr int samples_per_strip=5;
+    const auto& profile=effective_curve(polygon);
     array<double,strip_count+1> strips;
     for (int i=0;i<=strip_count;++i)
         strips[i]=bounds.lo.y+(bounds.hi.y-bounds.lo.y)*i/strip_count;
-    levels.insert(levels.end(),strips.begin(),strips.end());
-    sweep::Sections sections(polygon,{1,0},{0,0});
-    sections.add_levels(levels);
-    sort(levels.begin(),levels.end());
-    levels.erase(unique(levels.begin(),levels.end()),levels.end());
-
-    array<vector<sweep::Range>,strip_count> inside;
-    array<bool,strip_count> first{};
-    for (size_t i=1;i<levels.size();++i) {
-        const double lo=levels[i-1],hi=levels[i];
-        if (hi-lo<=1e-10) continue;
-        size_t strip=upper_bound(strips.begin(),strips.end(),(lo+hi)*.5)-strips.begin()-1;
-        if (strip>=strip_count) continue;
-        if (first[strip] && inside[strip].empty()) continue;
-        vector<sweep::Range> occupied;
-        for (const auto& span : sections.spans(lo,hi)) {
-            const double left=max(span.left0,span.left1),right=min(span.right0,span.right1);
-            if (left<right) occupied.emplace_back(left,right);
-        }
-        if (!first[strip]) {
-            inside[strip]=move(occupied);
-            first[strip]=true;
-            continue;
-        }
-        vector<sweep::Range> common;
-        for (auto [a,b] : inside[strip]) for (auto [x,y] : occupied)
-            if (max(a,x)<min(b,y)) common.emplace_back(max(a,x),min(b,y));
-        inside[strip]=move(common);
-    }
     vector<Window> covered;
-    for (int i=0;i<strip_count;++i) for (auto [left,right] : inside[i]) {
-        auto adjacent=find_if(covered.begin(),covered.end(),[&](const Window& item) {
-            return item.lo.x==left && item.hi.x==right && item.hi.y==strips[i];
-        });
-        if (adjacent!=covered.end()) adjacent->hi.y=strips[i+1];
-        else covered.push_back({{left,strips[i]},{right,strips[i+1]}});
+    for (int strip=0;strip<strip_count;++strip) {
+        const double y0=strips[strip], y1=strips[strip+1];
+        if (y1-y0<=1e-10) continue;
+        vector<pair<double,double>> common;
+        bool first=true;
+        for (int k=0;k<samples_per_strip;++k) {
+            const double t=(k+0.5)/samples_per_strip;
+            const double y=y0+(y1-y0)*t;
+            auto intervals=curve_geom::profile_horizontal_intervals(profile,y,margin);
+            if (first) { common=move(intervals); first=false; continue; }
+            vector<pair<double,double>> next;
+            for (const auto& a : common) for (const auto& b : intervals) {
+                const double lo=max(a.first,b.first),hi=min(a.second,b.second);
+                if (lo<hi) next.emplace_back(lo,hi);
+            }
+            common=move(next);
+        }
+        for (const auto& interval : common) {
+            const double left=interval.first+margin;
+            const double right=interval.second-margin;
+            if (left>=right) continue;
+            auto adjacent=find_if(covered.begin(),covered.end(),[&](const Window& item) {
+                return fabs(item.lo.x-left)<1e-8 && fabs(item.hi.x-right)<1e-8 &&
+                       fabs(item.hi.y-y0)<1e-8;
+            });
+            if (adjacent!=covered.end()) adjacent->hi.y=y1;
+            else covered.push_back({{left,y0},{right,y1}});
+        }
     }
     auto area=[](Window window) {
         return (window.hi.x-window.lo.x)*(window.hi.y-window.lo.y);
@@ -76,11 +74,8 @@ static vector<Window> inner_rectangles(const Poly& polygon, Window bounds) {
 }
 
 static vector<Window> local_rectangles(const Poly& poly,bool box) {
-    Window bounds{poly.outer.front(),poly.outer.front()};
-    for (Vec2 point : poly.outer) {
-        bounds.lo={min(bounds.lo.x,point.x),min(bounds.lo.y,point.y)};
-        bounds.hi={max(bounds.hi.x,point.x),max(bounds.hi.y,point.y)};
-    }
+    auto b=effective_curve(poly).bounds();
+    Window bounds{b.lo,b.hi};
     if (box) return {bounds};
     return inner_rectangles(poly,bounds);
 }

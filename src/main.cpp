@@ -428,7 +428,7 @@ static string base64_decode(const string& in){
 // ---------------------------------------------------------------------------
 static constexpr double GEOM_EPS = 1e-9;
 static constexpr double PI = 3.141592653589793238462643383279502884;
-static constexpr const char* CANDIDATE_POLICY_VERSION = "candidate-policy-v4-typed-line-arc-circle-contact-20261204";
+static constexpr const char* CANDIDATE_POLICY_VERSION = "candidate-policy-v5-authoritative-curve-line-arc-20261213";
 static constexpr int64_t UM_PER_MM = 1000000; // Integer coordinate encoding uses 1e-6 mm units.
 
 struct Vec2 {
@@ -445,6 +445,10 @@ static double len2(const Vec2&a){return sqrt(dot2(a,a));}
 static double dist2(const Vec2&a,const Vec2&b){return len2(a-b);}
 static Vec2 perp_left(const Vec2&a){return {-a.y,a.x};}
 static Vec2 perp_right(const Vec2&a){return {a.y,-a.x};}
+
+#include "curve_geometry.hpp"
+
+static double g_curve_mesh_tolerance_mm = 0.05;
 
 struct Vec3 {
     double x=0,y=0,z=0;
@@ -463,13 +467,92 @@ static constexpr array<pair<double,double>,2> box_planar_headings{{{1.,0.},{0.,1
 struct Poly {
     vector<Vec2> outer;
     vector<vector<Vec2>> holes;
+    // Authoritative line/arc boundary.  outer/holes are a derived, error-bounded
+    // point cache used by broad-phase and legacy acceleration code only.
+    shared_ptr<const curve_geom::Profile> curve;
     bool empty() const { return outer.size()<3; }
 };
 
-// Optional candidate-generation annotations for polygon extrusions.  These are
-// deliberately separate from Poly: every final collision/support check still
-// uses the original outer/holes verbatim.  Features only decide which contact
-// equations are worth trying.
+static curve_geom::Profile line_profile_from_poly(const Poly& p) {
+    return curve_geom::profile_from_point_rings(p.outer, p.holes);
+}
+
+static inline const curve_geom::Profile& effective_curve(const Poly& p) {
+    static thread_local curve_geom::Profile fallback;
+    if (p.curve) return *p.curve;
+    fallback = line_profile_from_poly(p);
+    return fallback;
+}
+
+static void canonicalize_derived_ring(vector<Vec2>& ring, bool want_ccw) {
+    if (ring.size()<3) return;
+    double area2=0.0;
+    for(size_t i=0;i<ring.size();++i){
+        const auto& a=ring[i]; const auto& b=ring[(i+1)%ring.size()];
+        area2+=a.x*b.y-b.x*a.y;
+    }
+    if ((area2>0.0)!=want_ccw) reverse(ring.begin(),ring.end());
+    size_t best=0;
+    for(size_t i=1;i<ring.size();++i)
+        if(ring[i].x<ring[best].x-1e-10 ||
+           (fabs(ring[i].x-ring[best].x)<=1e-10 && ring[i].y<ring[best].y)) best=i;
+    rotate(ring.begin(),ring.begin()+best,ring.end());
+}
+
+static Poly make_poly_from_curve(const curve_geom::Profile& profile,
+                                 double tolerance = -1.0) {
+    if (tolerance < 0.0) tolerance = g_curve_mesh_tolerance_mm;
+    Poly p;
+    p.curve = make_shared<const curve_geom::Profile>(profile);
+    p.outer = profile.outer.tessellate(tolerance);
+    canonicalize_derived_ring(p.outer,true);
+    for (const auto& hole : profile.holes) {
+        auto ring=hole.tessellate(tolerance);
+        canonicalize_derived_ring(ring,false);
+        p.holes.push_back(move(ring));
+    }
+    sort(p.holes.begin(),p.holes.end(),[](const vector<Vec2>&a,const vector<Vec2>&b){
+        if(a.empty()||b.empty())return a.size()>b.size();
+        if(fabs(a[0].x-b[0].x)>1e-10)return a[0].x<b[0].x;
+        return a[0].y<b[0].y;
+    });
+    return p;
+}
+
+static Poly transform_poly(const Poly& in, Vec2 x_axis, Vec2 y_axis, Vec2 origin) {
+    if (in.curve)
+        return make_poly_from_curve(
+            curve_geom::transform_profile(*in.curve,x_axis,y_axis,origin),
+            g_curve_mesh_tolerance_mm);
+    Poly out;
+    auto turn=[&](Vec2 q) { return origin + x_axis * q.x + y_axis * q.y; };
+    out.outer.reserve(in.outer.size());
+    for (Vec2 q : in.outer) out.outer.push_back(turn(q));
+    for (const auto& h : in.holes) {
+        vector<Vec2> hh; hh.reserve(h.size());
+        for (Vec2 q : h) hh.push_back(turn(q));
+        out.holes.push_back(move(hh));
+    }
+    return out;
+}
+
+static Poly translate_poly(const Poly& in, Vec2 shift) {
+    return transform_poly(in,{1,0},{0,1},shift);
+}
+
+static Poly rotate_poly(const Poly& in, double c, double s) {
+    return transform_poly(in,{c,s},{-s,c},{0,0});
+}
+
+static Poly rotate_poly_about(const Poly& in, Vec2 center, double c, double s) {
+    const Vec2 origin{center.x-c*center.x+s*center.y,
+                      center.y-s*center.x-c*center.y};
+    return transform_poly(in,{c,s},{-s,c},origin);
+}
+
+// Optional source annotations for polygon extrusions. They are used to build
+// the authoritative line/arc CurveProfile, not as hints over a polygon model.
+// The point cache in Poly is derived from the profile for acceleration only.
 struct ContourFeature {
     enum class Kind { Line, Arc, Circle, Polyline };
     Kind kind=Kind::Polyline;
@@ -493,10 +576,221 @@ struct ContourFeatureSet {
     vector<ContourFeature> outer;
     vector<vector<ContourFeature>> holes;
 };
+
+// Convert one fitted feature ring into authoritative line/arc edges. The source
+// polygon is still retained as a derived point cache, but the fitted features
+// become the boundary representation used by the exact curve predicates.
+static bool feature_ring_to_curve(const vector<ContourFeature>& features,
+                                  curve_geom::Ring& ring,
+                                  double connection_tolerance,
+                                  string& why) {
+    ring.edges.clear();
+    if (features.empty()) { why="empty feature ring"; return false; }
+    auto append_edge=[&](curve_geom::Edge e)->bool {
+        if (e.is_line() && dist2(e.a,e.b)<=1e-10) return true;
+        if (!ring.edges.empty()) {
+            const double gap=dist2(ring.edges.back().b,e.a);
+            if (gap>connection_tolerance+1e-7) {
+                why="non-contiguous fitted features (gap "+to_string(gap)+" mm)";
+                return false;
+            }
+            if (gap>1e-9)
+                ring.edges.push_back(curve_geom::Edge::line(ring.edges.back().b,e.a));
+        }
+        ring.edges.push_back(e);
+        return true;
+    };
+    for (const auto& f : features) {
+        if (f.kind==ContourFeature::Kind::Line) {
+            if (!append_edge(curve_geom::Edge::line(f.p0,f.p1))) return false;
+        } else if (f.kind==ContourFeature::Kind::Polyline) {
+            for (size_t i=1;i<f.points.size();++i)
+                if (!append_edge(curve_geom::Edge::line(f.points[i-1],f.points[i]))) return false;
+        } else if (f.kind==ContourFeature::Kind::Arc || f.kind==ContourFeature::Kind::Circle) {
+            double sweep=f.sweep_deg*curve_geom::cg_pi/180.0;
+            if (f.kind==ContourFeature::Kind::Circle && fabs(sweep)<2.0*curve_geom::cg_pi-1e-8)
+                sweep=(f.ccw?1.0:-1.0)*2.0*curve_geom::cg_pi;
+            if (!(f.radius>0)||!isfinite(f.radius)||!isfinite(sweep)||fabs(sweep)<=1e-10) {
+                why="degenerate fitted arc";
+                return false;
+            }
+            curve_geom::Edge e=curve_geom::Edge::arc(
+                f.center,f.radius,f.start_angle_deg*curve_geom::cg_pi/180.0,sweep);
+            if (!append_edge(e)) return false;
+        } else {
+            why="unsupported feature kind";
+            return false;
+        }
+    }
+    if (ring.edges.empty()) { why="no non-degenerate fitted edges"; return false; }
+    const double gap=dist2(ring.edges.back().b,ring.edges.front().a);
+    if (gap>connection_tolerance+1e-7) {
+        why="fitted ring is not closed (gap "+to_string(gap)+" mm)";
+        return false;
+    }
+    if (gap>1e-9)
+        ring.edges.push_back(curve_geom::Edge::line(ring.edges.back().b,ring.edges.front().a));
+    if (ring.edges.size()<1 || fabs(ring.signed_area())<=1e-8) {
+        why="fitted ring has zero area";
+        return false;
+    }
+    return true;
+}
+
+static bool profile_from_contour_features(const ContourFeatureSet& features,
+                                          curve_geom::Profile& profile,
+                                          string& why) {
+    if (!features.present) { why="no fitted features"; return false; }
+    const double tol=max(1e-5, features.tolerance_mm*1.5+1e-5);
+    profile=curve_geom::Profile{};
+    profile.fit_tolerance_mm=features.tolerance_mm;
+    profile.source_has_arcs=false;
+    if (!feature_ring_to_curve(features.outer,profile.outer,tol,why)) return false;
+    for (const auto& h : features.holes) {
+        curve_geom::Ring ring;
+        string hwhy;
+        if (!feature_ring_to_curve(h,ring,tol,hwhy)) { why=hwhy; return false; }
+        profile.holes.push_back(move(ring));
+    }
+    for (const auto& e : profile.outer.edges)
+        if (e.is_arc()) profile.source_has_arcs=true;
+    for (const auto& h : profile.holes)
+        for (const auto& e : h.edges) if (e.is_arc()) profile.source_has_arcs=true;
+    return true;
+}
+
+static ContourFeature feature_from_curve_edge(const curve_geom::Edge& e,
+                                              double max_error=0.0) {
+    ContourFeature f;
+    f.max_error_mm=max_error;
+    f.candidate_anchor=true;
+    if (e.is_line()) {
+        f.kind=ContourFeature::Kind::Line;
+        f.p0=e.a; f.p1=e.b;
+        f.length_mm=dist2(e.a,e.b);
+        f.points={e.a,e.b};
+    } else if (e.full_circle()) {
+        f.kind=ContourFeature::Kind::Circle;
+        f.center=e.center; f.radius=e.radius;
+        f.start_angle_deg=0.0;
+        f.end_angle_deg=360.0;
+        f.sweep_deg=360.0;
+        f.ccw=e.sweep>=0;
+        f.length_mm=2.0*curve_geom::cg_pi*e.radius;
+        f.arc_start=e.a; f.arc_end=e.b;
+    } else {
+        f.kind=ContourFeature::Kind::Arc;
+        f.center=e.center; f.radius=e.radius;
+        f.start_angle_deg=e.start_angle*180.0/curve_geom::cg_pi;
+        f.sweep_deg=e.sweep*180.0/curve_geom::cg_pi;
+        f.end_angle_deg=f.start_angle_deg+f.sweep_deg;
+        f.ccw=e.sweep>=0;
+        f.arc_start=e.a; f.arc_end=e.b;
+        f.length_mm=e.radius*fabs(e.sweep);
+    }
+    return f;
+}
+
+static Json curve_edge_to_json(const curve_geom::Edge& e) {
+    if (e.is_line())
+        return Json(Json::Object{{"kind","line"},{"p0",Json::Array{e.a.x,e.a.y}},
+                     {"p1",Json::Array{e.b.x,e.b.y}}});
+    return Json(Json::Object{{"kind","arc"},
+        {"center",Json::Array{e.center.x,e.center.y}},
+        {"radius_mm",e.radius},
+        {"start_angle_deg",e.start_angle*180.0/curve_geom::cg_pi},
+        {"sweep_deg",e.sweep*180.0/curve_geom::cg_pi}});
+}
+
+static Json curve_ring_to_json(const curve_geom::Ring& ring) {
+    Json out(Json::Array{});
+    for (const auto& e : ring.edges) out.push_back(curve_edge_to_json(e));
+    return out;
+}
+
+static Json curve_profile_to_json(const curve_geom::Profile& profile) {
+    Json holes(Json::Array{});
+    for (const auto& h : profile.holes) holes.push_back(curve_ring_to_json(h));
+    return Json(Json::Object{
+        {"schema","curve-profile/v1"},
+        {"fit_tolerance_mm",profile.fit_tolerance_mm},
+        {"max_error_mm",profile.max_error_mm},
+        {"outer",curve_ring_to_json(profile.outer)},
+        {"holes",move(holes)}});
+}
+
+static bool curve_edge_from_json(const Json& j, curve_geom::Edge& edge, string& why) {
+    const string kind=j.at("kind").s();
+    if (kind=="line") {
+        const auto& a=j.at("p0").a(); const auto& b=j.at("p1").a();
+        if (a.size()!=2||b.size()!=2) { why="bad line edge"; return false; }
+        edge=curve_geom::Edge::line({a[0].n(),a[1].n()},{b[0].n(),b[1].n()});
+        return true;
+    }
+    if (kind=="arc") {
+        const auto& c=j.at("center").a();
+        if (c.size()!=2) { why="bad arc center"; return false; }
+        const double r=j.at("radius_mm").n(-1);
+        const double start=j.at("start_angle_deg").n(nan(""));
+        const double sweep=j.at("sweep_deg").n(nan(""));
+        if (!(r>0)||!isfinite(start)||!isfinite(sweep)||fabs(sweep)<=1e-12) {
+            why="bad arc parameters"; return false;
+        }
+        edge=curve_geom::Edge::arc({c[0].n(),c[1].n()},r,
+            start*curve_geom::cg_pi/180.0,sweep*curve_geom::cg_pi/180.0);
+        return true;
+    }
+    why="unknown edge kind '"+kind+"'";
+    return false;
+}
+
+static bool curve_ring_from_json(const Json& j, curve_geom::Ring& ring, string& why) {
+    if (!j.is_arr()) { why="curve ring is not an array"; return false; }
+    for (const auto& item : j.a()) {
+        curve_geom::Edge e;
+        if (!curve_edge_from_json(item,e,why)) return false;
+        ring.edges.push_back(e);
+    }
+    if (ring.edges.empty() || !ring.closed(1e-6)) { why="curve ring is empty or not closed"; return false; }
+    return true;
+}
+
+static bool curve_profile_from_json(const Json& j, curve_geom::Profile& profile, string& why) {
+    if (!j.is_obj()) { why="curve profile is not an object"; return false; }
+    profile=curve_geom::Profile{};
+    profile.fit_tolerance_mm=j.at("fit_tolerance_mm").n(0);
+    profile.max_error_mm=j.at("max_error_mm").n(0);
+    if (!curve_ring_from_json(j.at("outer"),profile.outer,why)) return false;
+    for (const auto& h : j.at("holes").a()) {
+        curve_geom::Ring ring;
+        if (!curve_ring_from_json(h,ring,why)) return false;
+        profile.holes.push_back(move(ring));
+    }
+    curve_geom::normalize_profile_winding(profile);
+    profile.source_has_arcs=profile.has_arcs();
+    return true;
+}
+
+static ContourFeatureSet contour_features_from_curve(const curve_geom::Profile& profile) {
+    ContourFeatureSet out;
+    out.present=true;
+    out.source_schema="curve-line-geometry/v1";
+    out.tolerance_mm=profile.fit_tolerance_mm;
+    for (const auto& e : profile.outer.edges)
+        out.outer.push_back(feature_from_curve_edge(e,profile.max_error_mm));
+    for (const auto& h : profile.holes) {
+        vector<ContourFeature> row;
+        for (const auto& e : h.edges)
+            row.push_back(feature_from_curve_edge(e,profile.max_error_mm));
+        out.holes.push_back(move(row));
+    }
+    return out;
+}
 static double signed_area(const vector<Vec2>& p){
     double a=0; for(size_t i=0;i<p.size();++i){const auto&q=p[(i+1)%p.size()]; a+=p[i].x*q.y-q.x*p[i].y;} return a*0.5;
 }
 static double poly_area_abs(const Poly& p){
+    if (p.curve) return p.curve->area();
     double a=fabs(signed_area(p.outer)); for(auto&h:p.holes) a-=fabs(signed_area(h)); return a;
 }
 static void ensure_winding(vector<Vec2>& p, bool ccw){ if(p.size()<3)return; bool isccw=signed_area(p)>0; if(isccw!=ccw) reverse(p.begin(),p.end()); }
@@ -555,11 +849,75 @@ static bool point_in_contour(const Vec2& p,const vector<Vec2>& poly,double tol=1
 }
 // -1 outside, 0 on boundary, +1 strictly inside filled footprint (outer minus holes)
 static int point_in_poly(const Vec2& p,const Poly& poly,double tol=1e-8){
+    if (poly.curve) return curve_geom::point_in_profile(*poly.curve,p,tol);
     int bo=0; if(!point_in_contour(p,poly.outer,tol,&bo)) return -1;
     if(bo) return 0;
     for(auto&h:poly.holes){ int bh=0; bool hin=point_in_contour(p,h,tol,&bh); if(bh)return 0; if(hin)return -1; }
     return 1;
 }
+static bool segments_touch(const Vec2&a,const Vec2&b,const Vec2&c,const Vec2&d,double tol,Vec2*out);
+static vector<pair<Vec2,Vec2>> all_edges(const Poly& p);
+
+static void add_unique_point(vector<Vec2>& pts, Vec2 q, double tol) {
+    for (Vec2 r : pts) if (dist2(q,r)<=tol) return;
+    pts.push_back(q);
+}
+
+static vector<Vec2> line_poly_contact_points(Vec2 a, Vec2 b, const Poly& poly, double tol) {
+    vector<Vec2> pts;
+    if (poly.curve) {
+        auto line=curve_geom::Edge::line(a,b);
+        auto scan_ring=[&](const curve_geom::Ring& ring) {
+            for (const auto& e : ring.edges) {
+                auto hits=curve_geom::edge_intersections(line,e,tol);
+                for (Vec2 q : hits) add_unique_point(pts,q,tol);
+            }
+        };
+        scan_ring(poly.curve->outer);
+        for (const auto& h : poly.curve->holes) scan_ring(h);
+    } else {
+        for (const auto& e : all_edges(poly)) {
+            Vec2 q;
+            if (segments_touch(a,b,e.first,e.second,tol,&q)) add_unique_point(pts,q,tol);
+        }
+    }
+    if (pts.empty()) {
+        if (point_in_poly(a,poly,tol)>=0) add_unique_point(pts,a,tol);
+        else if (point_in_poly(b,poly,tol)>=0) add_unique_point(pts,b,tol);
+    }
+    return pts;
+}
+
+static vector<Vec2> curve_face_overlap_witnesses(const Poly& A, const Poly& B,
+                                                  double tol) {
+    vector<Vec2> pts;
+    const auto& ca=effective_curve(A);
+    const auto& cb=effective_curve(B);
+    for (Vec2 q : curve_geom::profile_boundary_intersections(ca,cb,tol))
+        add_unique_point(pts,q,tol);
+    auto scan=[&](const curve_geom::Profile& source, const Poly& target) {
+        auto scan_ring=[&](const curve_geom::Ring& ring) {
+            for (const auto& e : ring.edges) {
+                for (double t : {0.0,0.25,0.5,0.75,1.0}) {
+                    Vec2 q=e.point(t);
+                    if (point_in_poly(q,target,tol)>=0) add_unique_point(pts,q,tol);
+                }
+            }
+        };
+        scan_ring(source.outer);
+        for (const auto& h : source.holes) scan_ring(h);
+    };
+    scan(ca,B);
+    scan(cb,A);
+    if (pts.size()<2) {
+        if (auto q=curve_geom::profile_interior_point(ca,tol))
+            if (point_in_poly(*q,B,tol)>=0) add_unique_point(pts,*q,tol);
+        if (auto q=curve_geom::profile_interior_point(cb,tol))
+            if (point_in_poly(*q,A,tol)>=0) add_unique_point(pts,*q,tol);
+    }
+    return pts;
+}
+
 static bool segments_proper_intersection(const Vec2&a,const Vec2&b,const Vec2&c,const Vec2&d,Vec2*out=nullptr){
     Vec2 r=b-a,s=d-c; double den=cross2(r,s);
     if(fabs(den)<1e-12) return false;
@@ -594,6 +952,11 @@ static vector<pair<Vec2,Vec2>> all_edges(const Poly& p){
     return e;
 }
 static bool bbox_overlap2(const Poly&a,const Poly&b,double tol){
+    if (a.curve||b.curve) {
+        const auto& ca=effective_curve(a);
+        const auto& cb=effective_curve(b);
+        return ca.bounds().overlaps(cb.bounds(),tol);
+    }
     Vec2 amin{1e300,1e300},amax{-1e300,-1e300},bmin{1e300,1e300},bmax{-1e300,-1e300};
     for(auto&q:a.outer){amin.x=min(amin.x,q.x);amin.y=min(amin.y,q.y);amax.x=max(amax.x,q.x);amax.y=max(amax.y,q.y);}
     for(auto&q:b.outer){bmin.x=min(bmin.x,q.x);bmin.y=min(bmin.y,q.y);bmax.x=max(bmax.x,q.x);bmax.y=max(bmax.y,q.y);}
@@ -603,6 +966,8 @@ static bool bbox_overlap2(const Poly&a,const Poly&b,double tol){
 // for boundary-only contact: it returns false for a shared edge/point.
 static bool footprint_overlap_positive(const Poly& A,const Poly& B,double tol){
     if(!bbox_overlap2(A,B,tol)) return false;
+    if (A.curve||B.curve)
+        return curve_geom::profiles_overlap(effective_curve(A),effective_curve(B),tol);
     auto ea=all_edges(A), eb=all_edges(B);
     for(auto&[a,b]:ea) for(auto&[c,d]:eb){
         Vec2 ip;
@@ -827,27 +1192,38 @@ static vector<Vec2> solve_contact_loci(const ContactLocus& first,const ContactLo
 
 static vector<SideFace> build_side_faces(const Poly& p){
     vector<SideFace> out;
-    auto process=[&](const vector<Vec2>& contour){
-        size_t n=contour.size(); if(n<3)return;
-        for(size_t i=0;i<n;++i){
-            Vec2 a=contour[i],b=contour[(i+1)%n]; Vec2 e=b-a; double l=len2(e); if(l<1e-9)continue;
-            Vec2 nrm=perp_right(e)/l; double off=dot2(nrm,a);
-            if(!out.empty()){
-                SideFace& f=out.back();
-                if(dot2(f.normal,nrm)>1-1e-9 && fabs(f.offset-off)<=1e-7 && dist2(f.b,a)<=1e-7){
-                    f.b=b; continue;
-                }
+    auto append=[&](Vec2 a,Vec2 b) {
+        Vec2 e=b-a; double l=len2(e); if(l<1e-9)return;
+        Vec2 nrm=perp_right(e)/l; double off=dot2(nrm,a);
+        if(!out.empty()){
+            SideFace& f=out.back();
+            if(dot2(f.normal,nrm)>1-1e-9 && fabs(f.offset-off)<=1e-7 && dist2(f.b,a)<=1e-7){
+                f.b=b; return;
             }
-            out.push_back({nrm,a,b,off});
         }
-        // merge first and last if they are adjacent collinear faces
-        if(out.size()>=2){
-            SideFace&f=out.front(); SideFace&l=out.back();
-            if(dot2(f.normal,l.normal)>1-1e-9&&fabs(f.offset-l.offset)<=1e-7&&dist2(l.b,f.a)<=1e-7){ l.b=f.b; out.erase(out.begin()); }
-        }
+        out.push_back({nrm,a,b,off});
     };
-    process(p.outer);
-    for(auto&h:p.holes) process(h);
+    if (p.curve) {
+        // Arc edges are not silently converted into chords. Typed line/arc
+        // contacts are generated directly from the curve profile instead.
+        auto process_ring=[&](const curve_geom::Ring& ring) {
+            for (const auto& e : ring.edges)
+                if (e.is_line()) append(e.a,e.b);
+        };
+        process_ring(p.curve->outer);
+        for (const auto& h : p.curve->holes) process_ring(h);
+    } else {
+        auto process=[&](const vector<Vec2>& contour){
+            size_t n=contour.size(); if(n<3)return;
+            for(size_t i=0;i<n;++i) append(contour[i],contour[(i+1)%n]);
+        };
+        process(p.outer);
+        for(auto&h:p.holes) process(h);
+    }
+    if(out.size()>=2){
+        SideFace&f=out.front(); SideFace&l=out.back();
+        if(dot2(f.normal,l.normal)>1-1e-9&&fabs(f.offset-l.offset)<=1e-7&&dist2(l.b,f.a)<=1e-7){ l.b=f.b; out.erase(out.begin()); }
+    }
     return out;
 }
 
@@ -1134,6 +1510,12 @@ static ShapeDef parse_shape(const Json& g,const string& version_id){
         s.base_box_size=sz; s.height=sz.z;
         s.base_poly.outer={{0,0},{sz.x,0},{sz.x,sz.y},{0,sz.y}};
         s.base_poly.holes.clear(); normalize_poly(s.base_poly);
+        {
+            auto profile=curve_geom::profile_from_point_rings(s.base_poly.outer,s.base_poly.holes);
+            s.base_poly.curve=make_shared<const curve_geom::Profile>(profile);
+            if (!s.contour_features.present)
+                s.contour_features=contour_features_from_curve(profile);
+        }
         return s;
     }
     if(typ=="polygon_extrusion"||typ=="extrusion"||typ=="polygon"){
@@ -1187,6 +1569,26 @@ static ShapeDef parse_shape(const Json& g,const string& version_id){
         if(poly_area_abs(s.base_poly)<=1e-6) throw runtime_error("INVALID: zero-area polygon for "+version_id);
         if(s.contour_features.present&&have_bounds)
             s.contour_features=translated_contour_features(move(s.contour_features),feature_shift_x,feature_shift_y);
+        // Build the authoritative curve profile. Prefer fitted features when
+        // they describe a closed ring; otherwise every source edge is still a
+        // line segment in the curve model, so collision is never polygon-only.
+        {
+            curve_geom::Profile profile;
+            string why;
+            bool fitted=s.contour_features.present &&
+                profile_from_contour_features(s.contour_features,profile,why);
+            if (!fitted) {
+                if (s.contour_features.present)
+                    why="fitted contour fallback: "+why;
+                profile=curve_geom::profile_from_point_rings(s.base_poly.outer,s.base_poly.holes);
+                profile.fit_tolerance_mm=0.0;
+                profile.source_has_arcs=false;
+            }
+            profile.max_error_mm=s.contour_features.present ? s.contour_features.tolerance_mm : 0.0;
+            s.base_poly=make_poly_from_curve(profile,g_curve_mesh_tolerance_mm);
+            if (!s.contour_features.present || !fitted)
+                s.contour_features=contour_features_from_curve(*s.base_poly.curve);
+        }
         // Fitted geometry may contain open notches whose arc approximation
         // slightly crosses the source outer boundary.  Such a ring is still a
         // valid subtraction region for point_in_poly(); only source geometry
@@ -1264,6 +1666,23 @@ static OrientedShape finish_orientation(const ShapeDef& shape,const vector<array
         for(auto&q:o.footprint.outer){q.x-=fminx;q.y-=fminy;}
         for(auto&h:o.footprint.holes)for(auto&q:h){q.x-=fminx;q.y-=fminy;}
         try{ normalize_poly(o.footprint); }catch(...){continue;}
+        // Recover the authoritative line/arc profile in oriented coordinates.
+        // Extruded polygons preserve the source XY transform; boxes are always
+        // line-only rectangles and use the final footprint ring.
+        if (shape.kind==ShapeDef::Kind::PolygonExtrusion && shape.base_poly.curve) {
+            const double z0 = fabs(T[8]*0.0+T[9]*0.0+T[10]*0.0+T[11]-minz)<=1e-7 ? 0.0 : shape.height;
+            const Vec2 x_axis{T[0],T[4]};
+            const Vec2 y_axis{T[1],T[5]};
+            const Vec2 origin{T[2]*z0+T[3]-minx-fminx,
+                              T[6]*z0+T[7]-miny-fminy};
+            auto oriented_curve=curve_geom::transform_profile(*shape.base_poly.curve,x_axis,y_axis,origin);
+            curve_geom::normalize_profile_winding(oriented_curve);
+            o.footprint=make_poly_from_curve(oriented_curve,g_curve_mesh_tolerance_mm);
+        } else {
+            auto profile=curve_geom::profile_from_point_rings(o.footprint.outer,o.footprint.holes);
+            curve_geom::normalize_profile_winding(profile);
+            o.footprint=make_poly_from_curve(profile,g_curve_mesh_tolerance_mm);
+        }
         o.bboxW=0;o.bboxD=0; for(auto&q:o.footprint.outer){o.bboxW=max(o.bboxW,q.x);o.bboxD=max(o.bboxD,q.y);}
         if(o.bboxW<1e-8||o.bboxD<1e-8) continue;
         o.sides=build_side_faces(o.footprint);
@@ -1559,7 +1978,12 @@ static double um2mm(int64_t u){return (double)u/(double)UM_PER_MM;}
 static int64_t mm2um(double mm){return (int64_t)llround(mm*(double)UM_PER_MM);}
 static const OrientedShape& oriented_of(const Problem& pb,const Placement&p){return pb.parts[p.type].versions[p.version].orientations[p.orient];}
 static Poly world_footprint(const OrientedShape&o,const Placement&p){
-    Poly out; double x=um2mm(p.x_um),y=um2mm(p.y_um);
+    const double x=um2mm(p.x_um),y=um2mm(p.y_um);
+    if (o.footprint.curve) {
+        auto profile=curve_geom::translate_profile(*o.footprint.curve,{x,y});
+        return make_poly_from_curve(profile,g_curve_mesh_tolerance_mm);
+    }
+    Poly out;
     out.outer.reserve(o.footprint.outer.size()); for(auto&q:o.footprint.outer)out.outer.push_back({q.x+x,q.y+y});
     for(auto&h:o.footprint.holes){vector<Vec2> hh;hh.reserve(h.size());for(auto&q:h)hh.push_back({q.x+x,q.y+y});out.holes.push_back(move(hh));}
     return out;
@@ -1597,6 +2021,8 @@ static void add_contact(vector<ContactEvent>& ev,const string&a,const string&b,v
     ev.push_back({a,b,move(q)});
 }
 static vector<Vec2> collect_face_overlap_points(const Poly&A,const Poly&B,double tol){
+    if (A.curve || B.curve)
+        return curve_face_overlap_witnesses(A,B,tol);
     vector<Vec2> pts;
     auto add=[&](Vec2 q){for(auto&r:pts)if(dist2(q,r)<=tol*0.25+1e-6)return;pts.push_back(q);};
     for(auto&q:A.outer)if(point_in_poly(q,B,tol)>=0)add(q);
@@ -1728,12 +2154,7 @@ static ContactReport evaluate_contacts(const Problem& pb,const Placement& p,cons
             for(int side=0;side<2;++side){
                 double hz=side?qz1:qz0; if(hz<pz0-tol||hz>pz1+tol)continue;
                 // segment-vs-footprint closure
-                vector<Vec2> hits;
-                for(auto&e:all_edges(QF)){Vec2 ip;if(segments_touch(a,b,e.first,e.second,tol,&ip))hits.push_back(ip);}
-                if(hits.empty()){
-                    int s0=point_in_poly(a,QF,tol),s1=point_in_poly(b,QF,tol);
-                    if(s0>=0)hits.push_back(a); else if(s1>=0)hits.push_back(b);
-                }
+                vector<Vec2> hits=line_poly_contact_points(a,b,QF,tol);
                 vector<Vec3> pts; for(auto&r:hits)pts.push_back({r.x,r.y,hz});
                 add_contact(rep.events,pp+to_string(2+fi),qp+to_string(side?1:0),pts);
             }
@@ -1743,12 +2164,7 @@ static ContactReport evaluate_contacts(const Problem& pb,const Placement& p,cons
             const auto&sf=qo.sides[gi]; Vec2 a=sf.a+qpos,b=sf.b+qpos;
             for(int side=0;side<2;++side){
                 double hz=side?pz1:pz0; if(hz<qz0-tol||hz>qz1+tol)continue;
-                vector<Vec2> hits;
-                for(auto&e:all_edges(PF)){Vec2 ip;if(segments_touch(a,b,e.first,e.second,tol,&ip))hits.push_back(ip);}
-                if(hits.empty()){
-                    int s0=point_in_poly(a,PF,tol),s1=point_in_poly(b,PF,tol);
-                    if(s0>=0)hits.push_back(a); else if(s1>=0)hits.push_back(b);
-                }
+                vector<Vec2> hits=line_poly_contact_points(a,b,PF,tol);
                 vector<Vec3> pts; for(auto&r:hits)pts.push_back({r.x,r.y,hz});
                 add_contact(rep.events,pp+to_string(side?1:0),qp+to_string(2+gi),pts);
             }
@@ -2110,6 +2526,8 @@ struct ContactFastResult {
 
 static vector<Vec2> collect_face_overlap_points_cached(const Poly&A,const Poly&B,
         const vector<pair<Vec2,Vec2>>&ea,const vector<pair<Vec2,Vec2>>&eb,double tol){
+    if (A.curve || B.curve)
+        return curve_face_overlap_witnesses(A,B,tol);
     vector<Vec2> pts;
     auto add=[&](Vec2 q){for(auto&r:pts)if(dist2(q,r)<=tol*0.25+1e-6)return;pts.push_back(q);};
     for(auto&q:A.outer)if(point_in_poly(q,B,tol)>=0)add(q);
@@ -3577,6 +3995,50 @@ static void run_search(Problem&pb,SearchConfig&cfg,SearchBudget&budget,VisitedRe
 // ---------------------------------------------------------------------------
 // Self-tests (also exposed as --selftest)
 // ---------------------------------------------------------------------------
+static Json curve_geometry_stats(const Problem& pb) {
+    size_t profiles=0, arc_profiles=0, lines=0, arcs=0, forms=0;
+    double max_fit_error=0.0;
+    for (const auto& part : pb.parts) {
+        for (const auto& version : part.versions) {
+            if (version.shape.base_poly.curve) {
+                ++profiles;
+                if (version.shape.base_poly.curve->has_arcs()) ++arc_profiles;
+                for (const auto& e : version.shape.base_poly.curve->outer.edges) {
+                    if (e.is_line()) ++lines; else ++arcs;
+                }
+                for (const auto& h : version.shape.base_poly.curve->holes)
+                    for (const auto& e : h.edges) { if (e.is_line()) ++lines; else ++arcs; }
+                max_fit_error=max(max_fit_error,version.shape.base_poly.curve->max_error_mm);
+            }
+            for (const auto& o : version.orientations) {
+                if (!o.footprint.curve) continue;
+                ++forms;
+                if (o.footprint.curve->has_arcs()) ++arc_profiles;
+                for (const auto& e : o.footprint.curve->outer.edges) {
+                    if (e.is_line()) ++lines; else ++arcs;
+                }
+                for (const auto& h : o.footprint.curve->holes)
+                    for (const auto& e : h.edges) { if (e.is_line()) ++lines; else ++arcs; }
+                max_fit_error=max(max_fit_error,o.footprint.curve->max_error_mm);
+            }
+        }
+    }
+    return Json(Json::Object{
+        {"authoritative_representation","line_and_circular_arc_profile/v1"},
+        {"profile_forms",static_cast<int64_t>(forms)},
+        {"source_profiles",static_cast<int64_t>(profiles)},
+        {"profiles_with_arcs",static_cast<int64_t>(arc_profiles)},
+        {"line_edges",static_cast<int64_t>(lines)},
+        {"arc_edges",static_cast<int64_t>(arcs)},
+        {"derived_mesh_tolerance_mm",g_curve_mesh_tolerance_mm},
+        {"max_fit_error_mm",max_fit_error},
+        {"derived_point_cache_authoritative",false},
+        {"line_only_optional_backends",Json::Array{
+            "gpu_validation","polynomial_collision",
+            "largest_remaining_cavity_exact_prune","box_aabb_lookahead_prune"}},
+    });
+}
+
 static Problem parse_problem_text(const string&txt){Json j=JsonParser(txt).parse();return parse_problem(j,"<selftest>");}
 static int find_orientation(const Problem&pb,int ti,double w,double d,double h){
     const auto&pt=pb.parts[ti];for(size_t vi=0;vi<pt.versions.size();++vi){if(!pt.versions[vi].capacity_valid)continue;for(size_t oi=0;oi<pt.versions[vi].orientations.size();++oi){const auto&o=pt.versions[vi].orientations[oi];if(fabs(o.bboxW-w)<1e-5&&fabs(o.bboxD-d)<1e-5&&fabs(o.height-h)<1e-5)return (int)oi;}}return -1;
@@ -4006,6 +4468,7 @@ static Json make_result_json(const Problem&pb,const SearchConfig&cfg,const Stats
     j["box"]["lid_height_definition"]="max(top Z over all placed parts) - box inner height; negative is allowed";
     j["contact_rule"]="Each newly added part must have at least two distinguishable contact points on at least two distinct target boundary faces (box floor/walls or already placed parts). Same target face twice fails; the part's own face is not counted as a second target face. No virtual top face and no gravity.";
     j["candidate_generation"]="Primary candidates are exact wall/face/edge alignments and finite 1 mm (configurable) samples for remaining free directions with a hard candidate cap. No whole-box 1 mm 3D voxel sweep.";
+    j["curve_geometry"]=curve_geometry_stats(pb);
     j["down_face_area_policy"]="A logical face is emitted as a down orientation only when its real area is strictly >100 mm^2. Polygon hole area is subtracted. A version with no qualifying supported face gets zero orientations and an explicit limitation record.";
     j["search_config"]=config_to_json(cfg);
     j["statistics"]=stats_to_json(stats);
@@ -4019,7 +4482,7 @@ static Json make_result_json(const Problem&pb,const SearchConfig&cfg,const Stats
     j["limitations"]=Json(Json::Array{});
     for(auto&s:pb.limitations){j["limitations"].push_back(s);}
     j["limitations"].push_back("The search uses one heuristic type-selection order per state (fewest probe candidates, then larger volume). It does not exhaust all type-order permutations; this is a documented heuristic limit.");
-    j["limitations"].push_back("Contact checks are exact for the supported vertical-prism representation (boxes and polygon extrusions on top/bottom faces), with finite rotation lists. General triangular meshes and polygonal side-face-down orientations are not implemented.");
+    j["limitations"].push_back("Authoritative geometry is a line/circular-arc profile. The outer/holes point ring is a derived, error-bounded acceleration cache and is not used as the final collision/support representation. General triangular meshes and polygonal side-face-down orientations are not implemented.");
     j["limitations"].push_back("A timeout, candidate truncation, beam truncation, memory stop or empty finite frontier is not proof of infeasibility.");
     j["limitations"].push_back("memory_budget_mb is an estimated state/key memory budget, not a strict process RSS cap; candidates and checkpoint serialization can temporarily exceed it, and memory stops are checkpointed at the next safe layer boundary.");
     j["geometry_versions"]=Json(Json::Array{});
