@@ -53,7 +53,7 @@ static void collect(const Model& model,const Layout& prior) {
         const auto deadline=Clock::now()+chrono::milliseconds(650);
         uint64_t equations=0;
         while (requests.size()<limit && !cursor.finished && Clock::now()<deadline)
-            model.placements(prior,equations,deadline,nullptr,nullptr,false,&cursor,deadline,&memo);
+            model.placements(prior,equations,deadline,nullptr,nullptr,false,&cursor,&memo);
     }
     collecting=false;
 }

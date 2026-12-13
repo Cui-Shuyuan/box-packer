@@ -339,10 +339,9 @@ static int run(const Problem& pb, const CliOptions& opts, const string& checkpoi
     Search search(model);
     if (!opts.resume.empty()) search.load(opts.resume);
     double seconds = opts.time_sec.value_or(pb.cfg.time_budget_sec);
-    if (!(seconds > 0) || seconds > 1e9) throw runtime_error("INVALID: invalid three-face time budget");
     int threads = max(1, opts.threads.value_or(pb.cfg.threads));
     auto start = chrono::steady_clock::now();
-    auto deadline = start + chrono::duration_cast<chrono::steady_clock::duration>(chrono::duration<double>(seconds));
+    auto deadline = search_deadline_after(start,seconds);
     auto elapsed = [&] {
         return search.previous_seconds + chrono::duration<double>(chrono::steady_clock::now()-start).count();
     };

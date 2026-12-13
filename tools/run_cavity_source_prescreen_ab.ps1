@@ -1,8 +1,6 @@
 param(
-    [int]$TimeSec = 300,
-    [int]$Threads = 8,
-    [double]$CavityProofMs = 150,
-    [int]$CavityProofAudit = 0
+    [Parameter(Mandatory = $true)] [double]$TimeSec,
+    [int]$Threads = 8
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -34,14 +32,10 @@ $common = @(
     '--cavity-constraints',
     '--local-rect-cover',
     '--largest-remaining-cavity-exact-prune',
-    '--cavity-proof-ms', "$CavityProofMs",
     '--debug-profile',
     '--cavity-metrics',
     '--checkpoint-every-sec', '300'
 )
-if ($CavityProofAudit -gt 0) {
-    $common += @('--cavity-proof-audit', "$CavityProofAudit")
-}
 # Both runs intentionally omit --cavity-line-localization.
 $controlArgs = $common + @('--output', $controlDir)
 $treatmentArgs = $common + @('--cavity-source-prescreen', '--output', $treatmentDir)
@@ -87,8 +81,6 @@ $manifest = [ordered]@{
     checkpoint = $resume
     time_sec = $TimeSec
     threads = $Threads
-    cavity_proof_ms = $CavityProofMs
-    cavity_proof_audit = $CavityProofAudit
     feature_switch = '--cavity-source-prescreen'
     line_localization_enabled = $false
     started_utc = (Get-Date).ToUniversalTime().ToString('o')

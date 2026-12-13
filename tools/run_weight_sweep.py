@@ -16,7 +16,7 @@ def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('--input', required=True)
     ap.add_argument('--outdir', required=True)
-    ap.add_argument('--seconds', type=int, default=300)
+    ap.add_argument('--seconds', type=float, required=True)
     ap.add_argument('--threads', type=int, default=8)
     ap.add_argument('--exe', default='./bin/cavity-packer.exe')
     ap.add_argument('--names', default='', help='comma-separated subset of config names')
@@ -43,18 +43,15 @@ def main():
         json.dump(data,open(inp,'w'),indent=2)
         out=runs/name; out.mkdir(parents=True, exist_ok=True)
         cmd=[args.exe,'--input',str(inp),'--output',str(out),'--face-tiling','--hardest-first',
-             '--hardest-first-seconds',str(args.seconds),
-             '--hardest-first-batch','8','--hardest-first-probe-seconds','2',
+             '--time',str(args.seconds),
+             '--hardest-first-batch','8',
              '--hardest-first-max-trials-per-frame','0','--checkpoint-every-sec','0',
              '--threads',str(args.threads),'--hardest-first-progress-every-sec','10']
         progress_log.write(f"START {name} weights={wa},{wc},{ws},{wh} seconds={args.seconds} time={time.strftime('%F %T')}\n")
         t0=time.time()
         with open(out/'stdout.txt','w') as so, open(out/'stderr.txt','w') as se:
-            try:
-                r=subprocess.run(cmd,cwd=Path(__file__).resolve().parent.parent,stdout=so,stderr=se,timeout=args.seconds+120)
-                code=r.returncode
-            except subprocess.TimeoutExpired:
-                code=-999
+            r=subprocess.run(cmd,cwd=Path(__file__).resolve().parent.parent,stdout=so,stderr=se)
+            code=r.returncode
         elapsed=time.time()-t0
         entry={'name':name,'weights':{'area':wa,'concavity':wc,'slenderness':ws,'height':wh},
                'exit':code,'elapsed':elapsed}

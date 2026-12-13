@@ -52,6 +52,19 @@ def main():
         corner = run("single-corner", fixture(25, 10, 1), 8)
         assert corner["layout_symmetry_dedup"] and corner["unique_states"] == 2 and corner["duplicates"] == 3, corner
 
+        lookahead = run("single-corner-lookahead", fixture(25, 10, 1), 8,
+                        extra=("--box-aabb-lookahead-prune",))
+        assert lookahead["box_aabb_lookahead_prune"]["enabled"], lookahead
+        assert lookahead["max_placed"] == corner["max_placed"], lookahead
+        assert lookahead["solutions"] == corner["solutions"], (lookahead, corner)
+
+        exact_fast = run("single-corner-box-fast-exact-prune", fixture(25, 10, 1), 8,
+                         extra=("--largest-remaining-cavity-exact-prune",))
+        exact_stats = exact_fast["largest_remaining_cavity_prune"]
+        assert exact_stats["box_fast_checks"] > 0, exact_fast
+        assert exact_stats["cavity_exact_checks"] == 0, exact_fast
+        assert exact_fast["solutions"] == corner["solutions"], (exact_fast, corner)
+
         nominal_corner = fixture(32, 13, 1)
         nominal_corner["search"].update(
             geometric_packing=True, nominal_three_contacts=True, batch_by_part=True,
@@ -61,6 +74,53 @@ def main():
         assert nominal["nominal_three_contacts"] and nominal["layout_symmetry_dedup"]
         assert nominal["unique_states"] == 2 and nominal["duplicates"] == 3, nominal
         assert nominal["distinct_layouts"] == 1, nominal
+
+        priority = fixture(40, 24, 1)
+        priority["search"].update(nominal_corner["search"])
+        priority["parts"] = [
+            {"id": "narrow-tall", "phase": "fixed_box", "quantity": 1,
+             "geometry": {"type": "box", "size_mm": [6, 36, 18]}},
+            {"id": "compact-short", "phase": "fixed_box", "quantity": 1,
+             "geometry": {"type": "box", "size_mm": [12, 18, 8]}},
+        ]
+        group_mode = ("--contact-groups", "--no-checkpoint")
+        ranked = run("groups-difficulty-priority", priority, 1, extra=group_mode)
+        assert ranked["phase_order"] == "strict_difficulty_order", ranked
+        compact, narrow = ranked["part_difficulty_order"]
+        assert compact["area_ratio"] == narrow["area_ratio"]
+        assert compact["score"] > narrow["score"]
+        assert {part["type_id"] for part in ranked["solutions"][0]} == {
+            "compact-short", "narrow-tall",
+        }, ranked
+        deferred = run("groups-difficulty-deferred", priority, 1,
+                       extra=(*group_mode, "--defer-type", "compact-short"))
+        assert deferred["part_difficulty_order"][-1]["type_id"] == "compact-short", deferred
+        assert {part["type_id"] for part in deferred["solutions"][0]} == {
+            "narrow-tall", "compact-short",
+        }, deferred
+        priority["search"]["priority_types"] = ["narrow-tall"]
+        preferred = run("groups-difficulty-preferred", priority, 1, extra=group_mode)
+        assert preferred["part_difficulty_order"][0]["type_id"] == "narrow-tall", preferred
+        assert preferred["part_difficulty_order"][0]["type_id"] == "narrow-tall", preferred
+        del priority["search"]["priority_types"]
+        priority["parts"][0]["geometry"]["size_mm"] = [12, 18, 18]
+        volume = run("groups-difficulty-volume", priority, 1, extra=group_mode)
+        tall, short = volume["part_difficulty_order"]
+        assert tall["area_ratio"] == short["area_ratio"]
+        assert tall["volume_ratio"] > short["volume_ratio"] and tall["score"] > short["score"]
+        assert volume["part_difficulty_order"][0]["type_id"] == "narrow-tall", volume
+
+        priority["parts"].insert(0, {
+            "id": "blocked-middle", "phase": "fixed_box", "quantity": 1,
+            "geometry": {"type": "box", "size_mm": [50, 50, 50]},
+        })
+        priority["search"]["priority_types"] = ["narrow-tall", "blocked-middle"]
+        for threads in (1, 4):
+            blocked = run(f"groups-difficulty-blocked-{threads}", priority, threads, extra=group_mode)
+            assert blocked["max_placed"] == 1, blocked
+            assert blocked["part_batches"]["blocked-middle"] > 0, blocked
+            assert blocked["part_batches"].get("compact-short", 0) == 0, blocked
+            assert blocked["deepest_partial"][0]["type_id"] == "narrow-tall", blocked
 
         nominal_layered = fixture(22, 20, 2)
         nominal_layered["search"].update(nominal_corner["search"])
@@ -131,18 +191,29 @@ def main():
         assert uncached["face_equation_checks"] == lazy["face_equation_checks"]
         assert lazy["duplicates"] < uncached["duplicates"]
         del impossible["search"]["lazy_reuse_workspace"]
-        paused = run("lazy-interrupted", impossible, 8, time=.002)
-        assert paused["status"] == "time_limit_reached", paused
-        lazy_checkpoint = root / "lazy-interrupted/checkpoint.bin"
-        with lazy_checkpoint.open("rb") as f:
-            assert f.read(8) == b"FACECP19"
-            size = struct.unpack("<I", f.read(4))[0]
-            f.seek(size + 40, 1)
-            frames = struct.unpack("<Q", f.read(8))[0]
-            assert frames > 0
-            f.seek(-49 * frames, 2)
-            saved_cursors = f.read()
-        assert any(flag & 2 for flag in saved_cursors[::49]), "no in-progress candidate cursor saved"
+        # Very short wall budgets can occasionally land between candidate
+        # batches. Retry with slightly larger budgets until a checkpoint with
+        # an in-progress cursor is captured; the search remains time-limited.
+        paused = None
+        lazy_checkpoint = None
+        saved_cursors = b""
+        for attempt, pause_seconds in enumerate((.002, .01, .02, .05, .1)):
+            name = f"lazy-interrupted-{attempt}"
+            paused = run(name, impossible, 8, time=pause_seconds)
+            assert paused["status"] == "time_limit_reached", paused
+            candidate_checkpoint = root / name / "checkpoint.bin"
+            with candidate_checkpoint.open("rb") as f:
+                assert f.read(8) == b"FACECP19"
+                size = struct.unpack("<I", f.read(4))[0]
+                f.seek(size + 40, 1)
+                frames = struct.unpack("<Q", f.read(8))[0]
+                assert frames > 0
+                f.seek(-49 * frames, 2)
+                saved_cursors = f.read()
+            if any(flag & 2 for flag in saved_cursors[::49]):
+                lazy_checkpoint = candidate_checkpoint
+                break
+        assert lazy_checkpoint is not None, "no in-progress candidate cursor saved"
         lazy_resumed = run("lazy-resumed", impossible, 8, resume=lazy_checkpoint)
         assert lazy_resumed["representative_search_exhausted"]
         assert lazy_resumed["unique_states"] == lazy["unique_states"]

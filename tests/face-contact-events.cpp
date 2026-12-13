@@ -46,6 +46,21 @@ static void test_contact_events() {
             reached|=abs(r.s-goal.s)<1e-8 && abs(r.c-goal.c)<1e-8 && len2(t-origin)<1e-7;
         });
     assert(reached);
+
+    // A Catalog may outlive the caller's primitive vectors (the layout graph
+    // caches catalogs by feature signature).  It must own the primitive
+    // storage used by its Feature pointers.
+    vector<ContactPrimitive> owner_moving{
+        LineContact{{0,0},{4,0},{0,-1},0.,0.}};
+    vector<ContactPrimitive> owner_fixed{
+        LineContact{{0,-5},{0,5},{1,0},0.,0.}};
+    auto owned=make_unique<Catalog>(owner_moving,owner_fixed);
+    owner_moving.assign(4096,LineContact{{9,9},{10,10},{1,0},0.,0.});
+    owner_fixed.assign(4096,LineContact{{-9,-9},{-10,-10},{1,0},0.,0.});
+    assert(owned->moving.size()==1 && owned->fixed.size()==1);
+    assert(owned->relations.size()==1);
+    assert(len2(owned->moving.front().line->p1-Vec2{4,0})<1e-12);
+    assert(len2(owned->fixed.front().line->p1-Vec2{0,5})<1e-12);
 }
 
 static void test_contact_groups() {
@@ -272,6 +287,7 @@ static void test_mixed_contact_envelopes() {
     const vector<Window> occupied{{{-.1,-.1},{20.1,20.1}}},no_support;
     const InteriorBlockers interior(occupied,{20.,20.});
     Reachable blocked(catalog,square.outer,{20.,20.},witnesses,interior,no_support,0.);
+
     assert(blocked.pair_regions(0,5,{{0.,2*PI}}).empty());
     assert(blocked.center_region(0).empty());
     CenterRegion left{},right{};
@@ -307,6 +323,92 @@ static void test_finite_second_contact() {
     assert(!finite_slide(outside,relation,catalog.moving[0],catalog.fixed[0],{}, {0.,6.},{1.,0.}));
 }
 
+static void test_axis_aligned_box_headings() {
+    using namespace contact_events;
+    const vector<ContactPrimitive> side{LineContact{{0.,0.},{20.,0.},{0.,-1.},0.,0.}};
+    const Vec2 diagonal{sqrt(.5),sqrt(.5)};
+    const vector<ContactPrimitive> targets{
+        LineContact{{-10.,10.},{10.,-10.},diagonal,0.,0.},
+        CircleContact{{20.,20.},5.}};
+    const Catalog box_contacts(side,targets,true);
+    assert(box_contacts.curved.empty());
+    assert(box_contacts.locks.size()==3);
+    for (const auto& lock : box_contacts.locks)
+        assert((lock.turn.c==1. && lock.turn.s==0.) || (lock.turn.c==0. && lock.turn.s==1.));
+    assert(valid_contact(box_contacts.relations[0],box_contacts.moving[0],
+                         box_contacts.fixed[0],{},{}));
+
+    auto problem=parse_problem(JsonParser(R"({
+        "box":{"inner_size_mm":[60,60,20],"max_lid_mm":0},
+        "search":{"allow_layers":true,"angles_deg":[45]},
+        "parts":[
+            {"id":"box","phase":"fixed_box","quantity":1,
+             "geometry":{"type":"box","size_mm":[20,12,10]}},
+            {"id":"panel","phase":"public_board","quantity":1,
+             "geometry":{"type":"polygon_extrusion","outer":[[0,0],[20,0],[0,12]],"height_mm":2}}
+        ]
+    })").parse(),"<box-heading-test>",true);
+    const auto& orientations=problem.parts[0].versions[0].orientations;
+    assert(orientations.size()==6);
+    for (const auto& orientation : orientations)
+        assert(abs(poly_area_abs(orientation.footprint)-orientation.bboxW*orientation.bboxD)<1e-7);
+
+    Model model(problem);
+    for (const auto& [c,s] : box_planar_headings) {
+        auto world=Model::rotate(model.shapes[0].front().poly,c,s);
+        for (auto& p : world.outer) p=p+Vec2{25.,25.};
+        assert(model.fits(Tile(0,move(world),0.,model.shapes[0].front().height),{}));
+    }
+    for (size_t type=0;type<2;++type) {
+        const auto& form=model.shapes[type].front();
+        auto world=Model::rotate(form.poly,sqrt(.5),sqrt(.5));
+        for (auto& p : world.outer) p=p+Vec2{25.,25.};
+        assert(model.fits(Tile(type,move(world),0.,form.height),{})==(type==1));
+    }
+}
+
+static void test_exact_flip_creates_one_search_form() {
+    auto problem=parse_problem(JsonParser(R"({
+        "box":{"inner_size_mm":[50,40,10],"max_lid_mm":0},
+        "search":{"allow_layers":true,"use_contour_features":true},
+        "parts":[
+            {"id":"symmetric","phase":"public_board","quantity":1,"geometry":{
+                "type":"polygon_extrusion","outer":[[0,0],[20,0],[20,10],[0,10]],"height_mm":2}},
+            {"id":"asymmetric","phase":"public_board","quantity":1,"geometry":{
+                "type":"polygon_extrusion","outer":[[0,0],[20,0],[20,10],[0.001,10]],"height_mm":2}}
+        ]
+    })").parse(),"<exact-flip-search-forms>",false);
+    for (auto& part : problem.parts) {
+        auto& shape=part.versions.front().shape;
+        auto& features=shape.contour_features;
+        features.present=true;
+        const auto& outer=shape.base_poly.outer;
+        for (size_t i=0;i<outer.size();++i) {
+            ContourFeature line;
+            line.kind=ContourFeature::Kind::Line;
+            line.p0=outer[i];
+            line.p1=outer[(i+1)%outer.size()];
+            features.outer.push_back(line);
+        }
+    }
+    Model groups(problem,false,false,true);
+    assert(groups.shapes[0].size()==1 && groups.shapes[0][0].covers_equivalent_flip);
+    assert(groups.shapes[1].size()==2 && !groups.shapes[1][0].covers_equivalent_flip);
+    const auto& form=groups.shapes[0][0];
+    assert(form.contact_faces && form.contact_faces->top_support);
+    assert(form.contact_faces->lateral.size()==4 && form.contact_faces->lateral_ids.size()==4);
+    Tile placed(0,form.poly,0.,form.height);
+    placed.has_profile_pose=true;
+    placed.profile_c=1.;
+    assert(groups.accepts_top_contact(placed) && groups.target_contact_primitives(placed).size()==4);
+    const Json roles=groups.contact_face_roles();
+    assert(roles[0].at("forms")[0].at("placed_support_face").s()=="top");
+    assert(roles[0].at("forms")[0].at("moving_support_face").s()=="bottom");
+
+    Model legacy(problem);
+    assert(legacy.shapes[0].size()==2); // Legacy form indices are unchanged.
+}
+
 static void test_single_contact_placement() {
     auto pb=parse_problem(JsonParser(R"({
         "box":{"inner_size_mm":[30,30,10],"max_lid_mm":0},
@@ -331,7 +433,7 @@ static void test_single_contact_placement() {
     bool published_before_finish=false;
     do {
         auto batch=model.placements_from_contact_events({stand},equations,deadline,
-            nullptr,nullptr,cursor,deadline,nullptr,nullptr);
+            nullptr,nullptr,cursor,nullptr,nullptr);
         published_before_finish|=!cursor.finished && !batch.empty();
         candidates.insert(candidates.end(),make_move_iterator(batch.begin()),make_move_iterator(batch.end()));
     } while (!cursor.finished && chrono::steady_clock::now()<deadline);
@@ -360,5 +462,7 @@ int main() {
     face_tiling::test_mixed_contact_envelopes();
     face_tiling::test_guarded_slide_sweep();
     face_tiling::test_finite_second_contact();
+    face_tiling::test_axis_aligned_box_headings();
+    face_tiling::test_exact_flip_creates_one_search_form();
     face_tiling::test_single_contact_placement();
 }

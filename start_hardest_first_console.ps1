@@ -2,10 +2,9 @@ param(
     [string]$InputJson = "D:\3dprint\packing-tools\box-packer\runs\seti-scad-direct-20261128-221805\full\input.json",
     [string]$Output = "",
     [string]$Resume = "",
-    [int]$Seconds = 3600,
+    [Parameter(Mandatory = $true)] [double]$Seconds,
     [int]$Threads = 8,
     [double]$ProgressSeconds = 10.0,
-    [double]$ProbeSeconds = 2.0,
     [int]$MaxTrials = 0,
     [int]$CheckpointEverySec = 30
 )
@@ -22,9 +21,8 @@ $args = @(
     "--output", $Output,
     "--face-tiling",
     "--hardest-first",
-    "--hardest-first-seconds", $Seconds,
+    "--time", $Seconds,
     "--hardest-first-batch", 8,
-    "--hardest-first-probe-seconds", $ProbeSeconds,
     "--hardest-first-max-trials-per-frame", $MaxTrials,
     "--hardest-first-progress-every-sec", $ProgressSeconds,
     "--checkpoint-every-sec", $CheckpointEverySec,

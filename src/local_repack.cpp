@@ -13,7 +13,7 @@ struct Counters {
 };
 struct Deadline {
     chrono::steady_clock::time_point end;
-    explicit Deadline(double seconds):end(chrono::steady_clock::now()+chrono::duration_cast<chrono::steady_clock::duration>(chrono::duration<double>(seconds))){}
+    explicit Deadline(double seconds):end(search_deadline_after(chrono::steady_clock::now(),seconds)){}
     bool expired() const {return chrono::steady_clock::now()>=end;}
 };
 static double top(const Problem&pb,const Placement&p){return um2mm(p.z_um)+oriented_of(pb,p).height;}
@@ -530,7 +530,7 @@ static void save(const Problem&pb,const Solution&best,const string&outdir,const 
     SearchRunState run;run.solutions.push_back(best);write_scad_outputs(pb,run,outdir);
 }
 
-static void run_staged(const Problem&pb,Solution best,const string&outdir,double seconds,double roundSeconds,
+static void run_staged(const Problem&pb,Solution best,const string&outdir,Deadline& budget,
                        double goal,size_t maxNeighbours,size_t cap,uint64_t randomSeed){
     const double initial=best.total_height;
     const double initialExcess=excess_height(pb,best.witness,goal);
@@ -540,7 +540,6 @@ static void run_staged(const Problem&pb,Solution best,const string&outdir,double
     unordered_map<string,size_t> visits;
     Counters stats;
     Json history(Json::Array{});
-    Deadline budget(seconds);
     auto writeProgress=[&](const string&status){
         save(pb,best,outdir,stats,history,status,initial);
         Json progress(Json::Object{});
@@ -568,13 +567,9 @@ static void run_staged(const Problem&pb,Solution best,const string&outdir,double
         VerticalGraph graph(pb,base.parts);
         size_t n=min(maxNeighbours,size_t{8}+visit/peaks.size());
         auto slots=height_neighbourhood(graph,graph.critical_paths(),focus,goal,n);
-        double remaining=chrono::duration<double>(budget.end-chrono::steady_clock::now()).count();
-        if(remaining<=0)break;
-        double available=min(roundSeconds,remaining);
-        Deadline roundBudget(available);
-        Deadline generation(min(2.5,available/3));
+        if(budget.expired())break;
         auto candidates=propose_stage_moves(graph,slots,focus,goal,initial,base.excess,best.total_height,
-                                            cap,randomSeed+round*100003,generation,stats);
+                                            cap,randomSeed+round*100003,budget,stats);
         Json record(Json::Object{});
         record["round"]=(int64_t)round;
         record["focus_type"]=pb.parts[base.parts[focus].type].id;
@@ -584,13 +579,13 @@ static void run_staged(const Problem&pb,Solution best,const string&outdir,double
         record["before_excess_mm"]=base.excess;
         record["status"]="no_verified_move";
         for(auto&candidate:candidates){
-            if(roundBudget.expired())break;
+            if(budget.expired())break;
             auto key=layout_key(candidate.parts);
             if(acceptedLayouts.count(key))continue;
             ++stats.leaves;
             Solution solution;
             string why;
-            if(!order_and_verify(pb,candidate.parts,solution,why,&roundBudget)){
+            if(!order_and_verify(pb,candidate.parts,solution,why,&budget)){
                 if(why!="deadline"){
                     ++stats.contact_failures;
                     record["last_rejection"]=why;
@@ -629,7 +624,7 @@ static bool selftest(){
     int oa=find_orientation(pb,0,20,20,10),ob=find_orientation(pb,1,20,20,10);
     vector<Placement> seed={{0,0,oa,0,0,0},{1,0,ob,mm2um(20),0,0}};
     Placement a=seed[0],b=seed[1];a.x_um=mm2um(20);b.x_um=0;
-    Counters s;Deadline dl(10);bool found=false;
+    Counters s;Deadline dl(0);bool found=false;
     JointCsp csp(pb,seed,{0,1},{{a},{b}},s,dl);
     csp.on_solution=[&](const vector<Placement>&ps){Solution sol;string why;found=order_and_verify(pb,ps,sol,why);return found;};
     bool joint=csp.solve()&&found&&placements_collide(pb,a,seed[1],1e-6)&&placements_collide(pb,b,seed[0],1e-6);
@@ -650,20 +645,22 @@ static bool selftest(){
 }
 
 int run(int argc,char**argv){
-    string input,seedfile,outdir;double seconds=180,tol=2,roundSeconds=20;size_t cap=96,maxNeighbourhood=12;uint64_t randomSeed=1;
+    string input,seedfile,outdir;optional<double> seconds;double tol=2;size_t cap=96,maxNeighbourhood=12;uint64_t randomSeed=1;
     bool addAids=false,verifyOnly=false,compactOnly=false;
     optional<double> stagedTarget;
     for(int i=1;i<argc;++i){string a=argv[i];auto next=[&](){if(i+1>=argc)throw runtime_error("missing argument for "+a);return string(argv[++i]);};
         if(a=="--selftest")return selftest()?0:1;
         else if(a=="--input")input=next();else if(a=="--seed")seedfile=next();else if(a=="--output")outdir=next();
         else if(a=="--time")seconds=stod(next());else if(a=="--contact-tol")tol=stod(next());else if(a=="--domain-cap")cap=stoull(next());
-        else if(a=="--round-time")roundSeconds=stod(next());else if(a=="--max-neighbourhood")maxNeighbourhood=stoull(next());else if(a=="--random-seed")randomSeed=stoull(next());
+        else if(a=="--max-neighbourhood")maxNeighbourhood=stoull(next());else if(a=="--random-seed")randomSeed=stoull(next());
         else if(a=="--staged-target-lid")stagedTarget=stod(next());
         else if(a=="--add-player-aids")addAids=true;else if(a=="--verify-only")verifyOnly=true;else if(a=="--compact-only")compactOnly=true;else throw runtime_error("unknown option "+a);
     }
-    if(input.empty()||seedfile.empty()||outdir.empty()||!isfinite(seconds)||seconds<=0||!isfinite(roundSeconds)||roundSeconds<=0||cap<1||cap>4096||maxNeighbourhood<1||maxNeighbourhood>32)
-        throw runtime_error("required: --input FILE --seed FILE --output DIR [--time SECONDS] [--round-time SECONDS] [--max-neighbourhood 1..32] [--domain-cap 1..4096] [--random-seed N] [--staged-target-lid MM]");
+    if(input.empty()||seedfile.empty()||outdir.empty()||cap<1||cap>4096||maxNeighbourhood<1||maxNeighbourhood>32)
+        throw runtime_error("required: --input FILE --seed FILE --output DIR [--time SECONDS] [--max-neighbourhood 1..32] [--domain-cap 1..4096] [--random-seed N] [--staged-target-lid MM]");
     Problem pb=parse_problem(parse_json_file(input),input);pb.cfg.contact_tol_mm=tol;
+    const double totalSeconds=seconds.value_or(pb.cfg.time_budget_sec);
+    Deadline global(totalSeconds);
     if(stagedTarget&&(!isfinite(*stagedTarget)||pb.boxH+*stagedTarget<=0||pb.boxH+*stagedTarget>pb.zmax))
         throw runtime_error("staged target must give a positive total height within the hard lid limit");
     auto sj=parse_json_file(seedfile);string why;auto seed=parse_placements(pb,sj.at("placements_in_valid_insertion_order"),why);if(!why.empty())throw runtime_error(why);
@@ -682,7 +679,7 @@ int run(int argc,char**argv){
     save(pb,best,outdir,stats,history,"validated_seed",initial);
     if(verifyOnly)return 0;
     if(stagedTarget&&!compactOnly){
-        run_staged(pb,move(best),outdir,seconds,roundSeconds,pb.boxH+*stagedTarget,maxNeighbourhood,cap,randomSeed);
+        run_staged(pb,move(best),outdir,global,pb.boxH+*stagedTarget,maxNeighbourhood,cap,randomSeed);
         return 0;
     }
     auto compacted=compact_z(pb,seed);Solution compactSol;string compactWhy;
@@ -693,9 +690,9 @@ int run(int argc,char**argv){
     }else cout<<"joint_z_compaction candidate_height="<<compactHeight<<" accepted=no reason="<<compactWhy<<endl;
     save(pb,best,outdir,stats,history,"vertical_compaction_finished",initial);
     if(compactOnly)return 0;
-    Json runConfig(Json::Object{});runConfig["time_budget_sec"]=seconds;runConfig["round_time_sec"]=roundSeconds;runConfig["max_neighbourhood"]=(int64_t)maxNeighbourhood;runConfig["domain_cap"]=(int64_t)cap;runConfig["random_seed"]=(int64_t)randomSeed;runConfig["input_path"]=input;runConfig["seed_path"]=seedfile;
+    Json runConfig(Json::Object{});runConfig["time_budget_sec"]=totalSeconds;runConfig["max_neighbourhood"]=(int64_t)maxNeighbourhood;runConfig["domain_cap"]=(int64_t)cap;runConfig["random_seed"]=(int64_t)randomSeed;runConfig["input_path"]=input;runConfig["seed_path"]=seedfile;
     write_text_atomic((fs::path(outdir)/"run_config.json").string(),json_dump(runConfig,2));
-    Deadline global(seconds);size_t round=0;unordered_set<string> exhaustedDomains;
+    size_t round=0;unordered_set<string> exhaustedDomains;
     while(!global.expired()){
         // Alternate tight and broader reductions and grow the neighbourhood.
         double reductions[]={0.01,0.25,0.5,1.0};double reduction=reductions[round%4];double target=best.total_height-reduction;
@@ -719,32 +716,32 @@ int run(int argc,char**argv){
             dist+=1e-5*(tieRng()%100000);neighbours.push_back({dist,(int)i});
         }
         sort(neighbours.begin(),neighbours.end());for(auto[d,i]:neighbours)if(ids.size()<desired){ids.push_back(i);free[i]=1;}
-        auto now=chrono::steady_clock::now();double remain=chrono::duration<double>(global.end-now).count();Deadline local(min(roundSeconds,max(0.01,remain)));
+        const auto round_started=chrono::steady_clock::now();
         vector<Domain> domains;Json rec(Json::Object{});rec["round"]=(int64_t)round;rec["target_height_mm"]=target;rec["released_slots"]=Json(Json::Array{});rec["domain_sizes"]=Json(Json::Array{});
         bool emptyDomain=false;
-        for(int i:ids){rec["released_slots"].push_back(i);domains.push_back(make_domain(pb,seed,i,free,target,cap,stats,local,randomSeed+round*100003+i*1009));rec["domain_sizes"].push_back((int64_t)domains.back().size());
-            if(domains.back().empty()){emptyDomain=true;break;}if(local.expired())break;}
+        for(int i:ids){rec["released_slots"].push_back(i);domains.push_back(make_domain(pb,seed,i,free,target,cap,stats,global,randomSeed+round*100003+i*1009));rec["domain_sizes"].push_back((int64_t)domains.back().size());
+            if(domains.back().empty()){emptyDomain=true;break;}if(global.expired())break;}
         bool improved=false;string rejection;
         string domainKey;
-        if(!emptyDomain&&domains.size()==ids.size()&&!local.expired()){
+        if(!emptyDomain&&domains.size()==ids.size()&&!global.expired()){
             vector<string> variableKeys;
             for(size_t i=0;i<ids.size();++i){vector<string> poses;for(auto&p:domains[i])poses.push_back(pose_key(p));sort(poses.begin(),poses.end());string key=to_string(ids[i])+":";for(auto&pose:poses)key+=pose+";";variableKeys.push_back(move(key));}
             sort(variableKeys.begin(),variableKeys.end());domainKey=to_string(mm2um(target))+":";for(auto&key:variableKeys)domainKey+=key+"|";
         }
         if(!domainKey.empty()&&exhaustedDomains.count(domainKey))rec["status"]="duplicate_exhausted_domain_skipped";
-        else if(domains.size()==ids.size()&&!emptyDomain&&!local.expired()){
-            JointCsp csp(pb,seed,ids,move(domains),stats,local);
+        else if(domains.size()==ids.size()&&!emptyDomain&&!global.expired()){
+            JointCsp csp(pb,seed,ids,move(domains),stats,global);
             csp.on_solution=[&](const vector<Placement>&trial){
-                Solution sol;string err;if(!order_and_verify(pb,trial,sol,err,&local)){if(err!="deadline")++stats.contact_failures;rejection=err;return false;}
+                Solution sol;string err;if(!order_and_verify(pb,trial,sol,err,&global)){if(err!="deadline")++stats.contact_failures;rejection=err;return false;}
                 if(sol.total_height>=best.total_height-1e-6)return false;
                 best=move(sol);seed=trial;++stats.accepted;improved=true;return true;
             };
-            csp.solve();rec["status"]=improved?"improved":csp.timed_out?"neighbourhood_time_limit":"finite_domain_exhausted";
+            csp.solve();rec["status"]=improved?"improved":csp.timed_out?"time_limit_reached":"finite_domain_exhausted";
             if(!improved&&!csp.timed_out)exhaustedDomains.insert(domainKey);
             if(improved)exhaustedDomains.clear();
-        }else rec["status"]=emptyDomain&&!local.expired()?"empty_finite_domain":"domain_generation_time_limit";
+        }else rec["status"]=emptyDomain&&!global.expired()?"empty_finite_domain":"time_limit_reached";
         if(!rejection.empty())rec["last_rejection"]=rejection;
-        rec["wall_seconds"]=chrono::duration<double>(chrono::steady_clock::now()-now).count();
+        rec["wall_seconds"]=chrono::duration<double>(chrono::steady_clock::now()-round_started).count();
         rec["best_height_mm"]=best.total_height;history.push_back(rec);
         save(pb,best,outdir,stats,history,"searching",initial);
         cout<<"round="<<round<<" released="<<ids.size()<<" status="<<rec["status"].s()<<" best_lid="<<best.lid_height<<" nodes="<<stats.nodes<<" removed="<<stats.removed<<endl;

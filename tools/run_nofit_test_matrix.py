@@ -551,7 +551,7 @@ def gate_scenarios(args: argparse.Namespace, out_root: Path) -> list[ScenarioRes
         out_dir = out_root / "gate" / name
         out_dir.mkdir(parents=True, exist_ok=True)
         command = _cmd_with_environment(assignments, _gate_command(delay_ms, case_limit))
-        run_logged(scenario, command, out_dir, env_overrides=assignments, label="gate", timeout=1800)
+        run_logged(scenario, command, out_dir, env_overrides=assignments, label="gate")
         expect_zero(scenario, f"{name} process")
         stdout_raw = out_dir / "gate.stdout.log"
         stderr_raw = out_dir / "gate.stderr.log"

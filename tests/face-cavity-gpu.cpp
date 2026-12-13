@@ -61,7 +61,7 @@ static void collect(const Model& model,const Json& snapshot) {
         const auto deadline=Clock::now()+chrono::milliseconds(300);
         uint64_t equations=0;
         while (corpus.size()<sample_limit && !cursor.finished && Clock::now()<deadline) {
-            model.placements(prior,equations,deadline,nullptr,nullptr,false,&cursor,deadline,&memo);
+            model.placements(prior,equations,deadline,nullptr,nullptr,false,&cursor,&memo);
             if (!model.batch_by_part) break;
             cursor.after[0]=model.part_priority[type];
         }

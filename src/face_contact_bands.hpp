@@ -4,6 +4,11 @@ namespace contact_bands {
 // Approximate contiguous outline segments for locating faces. Track the
 // maximum residual so the approximation consumes part of the contact budget.
 static vector<SideFace> fitted_faces(const Poly& shape, double tolerance) {
+    // With an authoritative curve profile, never fit new chords across the
+    // derived point ring. Straight curve edges are exact; circular arcs are
+    // handled by typed arc/circle contacts rather than tangent SideFaces.
+    if (shape.curve)
+        return build_side_faces(shape);
     if (shape.outer.size() <= 8 || tolerance <= geometric_epsilon)
         return build_side_faces(shape);
     vector<SideFace> faces;
