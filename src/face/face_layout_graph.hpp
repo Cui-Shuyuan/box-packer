@@ -3,14 +3,14 @@
 // Single-step floating layout graph (version 2).
 //
 // The graph implementation is split into real methods of
-// layout_graph_detail::LayoutGraphSearchState.  Helper declarations still live
-// in bounded include segments; method bodies are compiled from the
-// layout_graph_search_*.cpp translation units.
-#include "face/internal/layout_graph_helpers.inc"
-#include "face/internal/layout_graph_node.inc"
-#include "face/internal/layout_graph_task_queue.inc"
-#include "face/internal/layout_graph_frontier.inc"
-#include "face/internal/layout_graph_search_utils.inc"
+// layout_graph_detail::LayoutGraphSearchState.  Helper declarations live in
+// normal internal headers under face/internal; method bodies are compiled from
+// the layout_graph_search_*.cpp translation units.
+#include "face/internal/layout_graph_helpers.hpp"
+#include "face/internal/layout_graph_node.hpp"
+#include "face/internal/layout_graph_task_queue.hpp"
+#include "face/internal/layout_graph_frontier.hpp"
+#include "face/internal/layout_graph_search_utils.hpp"
 
 namespace layout_graph_detail {
 inline thread_local std::vector<Task>* worker_local_task_buffer=nullptr;

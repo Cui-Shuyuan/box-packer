@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// layout_keys.hpp - included inside the face_tiling namespace context.
 // Canonical layout keys and rotation hashing.
 struct Key {
     vector<SharedTileKey> tiles;

@@ -27,8 +27,7 @@ COMMON_SRCS := src/core/json.cpp src/core/geometry_io.cpp src/core/contour_geome
 	src/solver/beam_search.cpp src/solver/result_output.cpp \
 	src/solver/standard_search.cpp src/input/cli.cpp
 FACE_ENGINE_SRCS := src/face_tiling_model.cpp src/face_tiling_contact.cpp \
-	src/face_tiling_placement.cpp src/face_tiling_probe.cpp src/face_tiling_hardest_first.cpp \
-	src/face_tiling_hardest_branching.cpp src/face_tiling_hardest_context.cpp
+	src/face_tiling_placement.cpp
 CAVITY_SRCS := src/main.cpp src/app/cli_runner.cpp src/face_tiling.cpp \
 	$(FACE_ENGINE_SRCS) \
 	src/face/layout_graph_search.cpp src/face/layout_graph_search_internal_lns.cpp \

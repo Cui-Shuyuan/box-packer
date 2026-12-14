@@ -1,7 +1,6 @@
 #pragma once
 // Shared include context for the split layout-graph search implementation.
 #include "face_tiling_internal.hpp"
-#include "face_tiling_modes.hpp"
 
 namespace face_tiling {
 // These implementation headers are intentionally included in the face_tiling

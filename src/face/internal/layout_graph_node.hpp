@@ -1,4 +1,6 @@
-// Split from face_layout_graph.hpp; included by the umbrella header.
+#pragma once
+
+// layout_graph_node.hpp - included inside the face_tiling namespace context.
 // Persistent graph node and retry metadata.
 namespace layout_graph_detail {
 struct Node {

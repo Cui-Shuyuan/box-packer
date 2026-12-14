@@ -361,6 +361,175 @@ double read_box_max_lid_mm(const Json& boxj){
         throw runtime_error("INVALID: max_lid_mm must be finite and nonnegative");
     return value;
 }
+namespace {
+
+enum class SearchOptionKind { Bool, Integer, Number, String, StringArray, Object };
+
+struct LayeredSearchOptionSpec {
+    const char* key;
+    SearchOptionKind kind;
+};
+
+// Single source of truth for layered/contact search options.  The same table
+// drives both input validation and engine selection, so a newly added option
+// cannot be accepted by the parser while silently leaving the standard beam
+// engine selected.
+constexpr LayeredSearchOptionSpec kLayeredSearchOptionSpecs[] = {
+    {"allow_layers", SearchOptionKind::Bool},
+    {"allow_endpoint_anchor", SearchOptionKind::Bool},
+    {"first_solution_only", SearchOptionKind::Bool},
+    {"geometric_packing", SearchOptionKind::Bool},
+    {"nominal_three_contacts", SearchOptionKind::Bool},
+    {"batch_by_part", SearchOptionKind::Bool},
+    {"fitted_contact_bands", SearchOptionKind::Bool},
+    {"fitted_contact_fallback_only", SearchOptionKind::Bool},
+    {"fixed_support_fallback", SearchOptionKind::Bool},
+    {"improve_after_solution", SearchOptionKind::Bool},
+    {"rectangular_cavity_filter", SearchOptionKind::Bool},
+    {"root_face_first", SearchOptionKind::Bool},
+    {"single_side_contact_fallback", SearchOptionKind::Bool},
+    {"critical_z_alignments", SearchOptionKind::Bool},
+    {"lazy_reuse_workspace", SearchOptionKind::Bool},
+    {"candidate_reuse_probe", SearchOptionKind::Bool},
+    {"box_aabb_lookahead_prune", SearchOptionKind::Bool},
+    {"layout_graph_clearance_prune", SearchOptionKind::Bool},
+    {"layout_graph_clearance_target_prune", SearchOptionKind::Bool},
+    {"layout_graph_contact_provenance", SearchOptionKind::Bool},
+    {"layout_graph_internal_lns", SearchOptionKind::Bool},
+    {"require_horizontal_support", SearchOptionKind::Bool},
+    {"strict_lid_limit", SearchOptionKind::Bool},
+    {"rank_wide_side_contacts", SearchOptionKind::Bool},
+    {"polynomial_collision", SearchOptionKind::Bool},
+    {"largest_remaining_cavity_prune", SearchOptionKind::Bool},
+    {"largest_remaining_cavity_shape_prune", SearchOptionKind::Bool},
+    {"largest_remaining_cavity_exact_prune", SearchOptionKind::Bool},
+    {"contour_circle_contacts", SearchOptionKind::Bool},
+    {"layout_graph_cold_state", SearchOptionKind::Bool},
+    {"layout_graph_compact_pending_candidates", SearchOptionKind::Bool},
+    {"layout_graph_height_repair", SearchOptionKind::Bool},
+    {"layout_graph_remove_small_first", SearchOptionKind::Bool},
+    {"layout_graph_depth_priority_enabled", SearchOptionKind::Bool},
+    {"layout_graph_post_beam_repair", SearchOptionKind::Bool},
+    {"layout_graph_hard_height_prune", SearchOptionKind::Bool},
+    {"layout_graph_internal_solver_quality", SearchOptionKind::Bool},
+    {"layout_graph_internal_node_frontier", SearchOptionKind::Bool},
+    {"layout_graph_internal_bootstrap_enabled", SearchOptionKind::Bool},
+    {"layout_graph_neighbor_continuation", SearchOptionKind::Bool},
+    {"layout_graph_queue_retry_nodes", SearchOptionKind::Bool},
+
+    {"min_contact_faces", SearchOptionKind::Integer},
+    {"max_anchor_faces_per_part", SearchOptionKind::Integer},
+    {"lazy_candidate_batch", SearchOptionKind::Integer},
+    {"polynomial_max_degree", SearchOptionKind::Integer},
+    {"contour_arc_tangent_samples", SearchOptionKind::Integer},
+    {"contour_circle_tangent_samples", SearchOptionKind::Integer},
+    {"candidate_order_seed", SearchOptionKind::Integer},
+    {"single_side_contact_fallback_min_depth", SearchOptionKind::Integer},
+    {"box_aabb_lookahead_horizon", SearchOptionKind::Integer},
+    {"layout_graph_catalog_cache_capacity", SearchOptionKind::Integer},
+    {"layout_graph_beam_width", SearchOptionKind::Integer},
+    {"layout_graph_max_nodes", SearchOptionKind::Integer},
+    {"layout_graph_beam_max_width", SearchOptionKind::Integer},
+    {"layout_graph_beam_growth_factor", SearchOptionKind::Integer},
+    {"layout_graph_blocker_max_targets_per_node", SearchOptionKind::Integer},
+    {"layout_graph_cold_state_start_nodes", SearchOptionKind::Integer},
+    {"layout_graph_cold_state_interval_nodes", SearchOptionKind::Integer},
+    {"layout_graph_deferred_task_cap", SearchOptionKind::Integer},
+    {"layout_graph_depth_window", SearchOptionKind::Integer},
+    {"layout_graph_height_repair_max_moves", SearchOptionKind::Integer},
+    {"layout_graph_internal_elite_source_percent", SearchOptionKind::Integer},
+    {"layout_graph_internal_protected_priority_prefix", SearchOptionKind::Integer},
+    {"layout_graph_node_event_limit", SearchOptionKind::Integer},
+    {"layout_graph_node_frontier_width", SearchOptionKind::Integer},
+    {"layout_graph_queue_capacity", SearchOptionKind::Integer},
+    {"layout_graph_repair_lateral_limit", SearchOptionKind::Integer},
+    {"layout_graph_retry_node_task_budget", SearchOptionKind::Integer},
+    {"layout_graph_type_branch_limit", SearchOptionKind::Integer},
+    {"layout_graph_wall_max_trials", SearchOptionKind::Integer},
+    {"layout_graph_wall_remove_count", SearchOptionKind::Integer},
+    {"layout_graph_worker_local_task_budget", SearchOptionKind::Integer},
+
+    {"incumbent_lid_mm", SearchOptionKind::Number},
+    {"min_face_overlap_ratio", SearchOptionKind::Number},
+    {"min_support_overlap_ratio", SearchOptionKind::Number},
+    {"polynomial_tolerance_mm", SearchOptionKind::Number},
+    {"contour_anchor_min_length_mm", SearchOptionKind::Number},
+    {"contour_arc_candidate_min_length_mm", SearchOptionKind::Number},
+    {"contour_arc_candidate_min_radius_mm", SearchOptionKind::Number},
+    {"layout_graph_memory_guard_mb", SearchOptionKind::Number},
+    {"layout_graph_candidate_slice_ms", SearchOptionKind::Number},
+    {"layout_graph_internal_direction_sec", SearchOptionKind::Number},
+    {"layout_graph_internal_direction_absolute_cap_sec", SearchOptionKind::Number},
+    {"layout_graph_internal_min_direction_sec", SearchOptionKind::Number},
+    {"layout_graph_internal_add_child_yield_threshold", SearchOptionKind::Number},
+    {"layout_graph_internal_wall_cooldown_sec", SearchOptionKind::Number},
+    {"layout_graph_depth_pressure_high_ratio", SearchOptionKind::Number},
+    {"layout_graph_depth_pressure_low_ratio", SearchOptionKind::Number},
+    {"layout_graph_wall_escape_cooldown_sec", SearchOptionKind::Number},
+    {"layout_graph_wall_remove_growth_factor", SearchOptionKind::Number},
+    {"layout_graph_memory_accounting_every_sec", SearchOptionKind::Number},
+
+    {"layout_graph_beam_mode", SearchOptionKind::String},
+    {"layout_graph_internal_scheduler_mode", SearchOptionKind::String},
+
+    {"priority_types", SearchOptionKind::StringArray},
+    {"difficulty_type_order", SearchOptionKind::StringArray},
+
+    {"fixed_floor_support", SearchOptionKind::Object},
+};
+
+bool starts_with_layout_graph(const std::string& key) {
+    return key.rfind("layout_graph_", 0) == 0;
+}
+
+} // namespace
+
+bool input_requests_layered_engine(const Json& raw) {
+    const Json& search = raw.at("search");
+    if (search.is_obj()) {
+        for (const auto& spec : kLayeredSearchOptionSpecs) {
+            if (!search.has(spec.key)) continue;
+            const Json& value = search.at(spec.key);
+            if (spec.kind == SearchOptionKind::Bool) {
+                if (value.is_bool() && value.b()) return true;
+            } else {
+                return true;
+            }
+        }
+        // Unknown future layout_graph_* options are accepted for forward
+        // compatibility and still select the layered/contact engine.
+        for (const auto& [key, value] : search.o()) {
+            if (!starts_with_layout_graph(key)) continue;
+            if (value.is_bool()) {
+                if (value.b()) return true;
+            } else {
+                return true;
+            }
+        }
+    }
+    const Json& parts = raw.at("parts");
+    if (parts.is_arr()) {
+        for (const auto& part : parts.a()) {
+            if (part.is_obj() && part.at("floor_only").is_bool() &&
+                part.at("floor_only").b()) return true;
+        }
+    }
+    return false;
+}
+
+bool search_requests_layout_graph(const Json& search) {
+    if (!search.is_obj()) return false;
+    for (const auto& [key, value] : search.o()) {
+        if (!starts_with_layout_graph(key)) continue;
+        if (value.is_bool()) {
+            if (value.b()) return true;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
 SearchConfig parse_search_config(const Json& j){
     SearchConfig c; if(!j.is_obj()) return c;
     auto invalid=[&](const char* k,const string& why)->void {
@@ -461,93 +630,39 @@ SearchConfig parse_search_config(const Json& j){
         const Json& value=j.at("down_faces");
         if(!value.is_str()||value.s()!="all") invalid("down_faces","must be 'all'");
     }
-    if(j.has("first_solution_only")) (void)getb("first_solution_only",true);
-    if(j.has("improve_after_solution")) (void)getb("improve_after_solution",true);
-    if(j.has("priority_types")){
-        const Json& values=j.at("priority_types");
-        if(!values.is_arr()) invalid("priority_types","must be an array of strings");
-        for(const auto& value : values.a())
-            if(!value.is_str()) invalid("priority_types","must be an array of strings");
-    }
-    if(j.has("difficulty_type_order")){
-        const Json& values=j.at("difficulty_type_order");
-        if(!values.is_arr()) invalid("difficulty_type_order","must be an array of strings");
-        for(const auto& value : values.a())
-            if(!value.is_str()) invalid("difficulty_type_order","must be an array of strings");
-    }
-    if(j.has("incumbent_lid_mm")) (void)getn("incumbent_lid_mm",0.0);
 
-    // Public layered/contact search switches.  Keep type validation close to
-    // the canonical input boundary even though their numeric ranges are also
-    // checked by Model where needed.
+    // Layered/contact options share one specification table with engine
+    // selection.  Validate their JSON types at the canonical boundary; range
+    // checks that depend on a particular option follow below.
     if(j.has("floor_only"))
         invalid("floor_only","must be specified on a part, not inside search");
-    for(const char* k : {
-            "allow_layers","allow_endpoint_anchor","first_solution_only",
-            "geometric_packing","nominal_three_contacts","batch_by_part",
-            "fitted_contact_bands","fitted_contact_fallback_only",
-            "fixed_support_fallback","improve_after_solution",
-            "rectangular_cavity_filter","root_face_first",
-            "single_side_contact_fallback","critical_z_alignments",
-            "lazy_reuse_workspace","candidate_reuse_probe",
-            "box_aabb_lookahead_prune","layout_graph_clearance_prune",
-            "layout_graph_clearance_target_prune",
-            "layout_graph_contact_provenance","layout_graph_internal_lns",
-            "require_horizontal_support","strict_lid_limit",
-            "rank_wide_side_contacts","polynomial_collision",
-            "largest_remaining_cavity_prune",
-            "largest_remaining_cavity_shape_prune",
-            "largest_remaining_cavity_exact_prune",
-            "contour_circle_contacts","layout_graph_cold_state",
-            "layout_graph_compact_pending_candidates",
-            "layout_graph_height_repair","layout_graph_remove_small_first",
-            "layout_graph_depth_priority_enabled","layout_graph_post_beam_repair",
-            "layout_graph_hard_height_prune",
-            "layout_graph_internal_solver_quality",
-            "layout_graph_internal_node_frontier",
-            "layout_graph_internal_bootstrap_enabled",
-            "layout_graph_neighbor_continuation",
-            "layout_graph_queue_retry_nodes"})
-        (void)getb(k,false);
-    for(const char* k : {
-            "min_contact_faces","max_anchor_faces_per_part",
-            "lazy_candidate_batch","polynomial_max_degree",
-            "contour_arc_tangent_samples","contour_circle_tangent_samples",
-            "candidate_order_seed","single_side_contact_fallback_min_depth",
-            "box_aabb_lookahead_horizon","layout_graph_catalog_cache_capacity",
-            "layout_graph_beam_width","layout_graph_max_nodes",
-            "layout_graph_beam_max_width","layout_graph_beam_growth_factor",
-            "layout_graph_blocker_max_targets_per_node",
-            "layout_graph_cold_state_start_nodes",
-            "layout_graph_cold_state_interval_nodes","layout_graph_deferred_task_cap",
-            "layout_graph_depth_window","layout_graph_height_repair_max_moves",
-            "layout_graph_internal_elite_source_percent",
-            "layout_graph_internal_protected_priority_prefix",
-            "layout_graph_node_event_limit","layout_graph_node_frontier_width",
-            "layout_graph_queue_capacity","layout_graph_repair_lateral_limit",
-            "layout_graph_retry_node_task_budget","layout_graph_type_branch_limit",
-            "layout_graph_wall_max_trials","layout_graph_wall_remove_count",
-            "layout_graph_worker_local_task_budget"})
-        (void)geti(k,0);
-    for(const char* k : {
-            "min_face_overlap_ratio","min_support_overlap_ratio",
-            "polynomial_tolerance_mm","contour_anchor_min_length_mm",
-            "contour_arc_candidate_min_length_mm",
-            "contour_arc_candidate_min_radius_mm",
-            "layout_graph_memory_guard_mb","layout_graph_candidate_slice_ms",
-            "layout_graph_internal_direction_sec",
-            "layout_graph_internal_direction_absolute_cap_sec",
-            "layout_graph_internal_min_direction_sec",
-            "layout_graph_internal_add_child_yield_threshold",
-            "layout_graph_internal_wall_cooldown_sec",
-            "layout_graph_depth_pressure_high_ratio",
-            "layout_graph_depth_pressure_low_ratio",
-            "layout_graph_wall_escape_cooldown_sec",
-            "layout_graph_wall_remove_growth_factor",
-            "layout_graph_memory_accounting_every_sec"})
-        (void)getn(k,0.0);
-    if(j.has("fixed_floor_support") && !j.at("fixed_floor_support").is_obj())
-        invalid("fixed_floor_support","must be an object");
+    for(const auto& spec : kLayeredSearchOptionSpecs){
+        if(!j.has(spec.key)) continue;
+        const Json& value=j.at(spec.key);
+        switch(spec.kind){
+            case SearchOptionKind::Bool:
+                (void)getb(spec.key,false);
+                break;
+            case SearchOptionKind::Integer:
+                (void)geti(spec.key,0);
+                break;
+            case SearchOptionKind::Number:
+                (void)getn(spec.key,0.0);
+                break;
+            case SearchOptionKind::String:
+                if(!value.is_str()) invalid(spec.key,"must be a string");
+                break;
+            case SearchOptionKind::StringArray:
+                if(!value.is_arr()) invalid(spec.key,"must be an array of strings");
+                for(const auto& item : value.a())
+                    if(!item.is_str()) invalid(spec.key,"must be an array of strings");
+                break;
+            case SearchOptionKind::Object:
+                if(!value.is_obj()) invalid(spec.key,"must be an object");
+                break;
+        }
+    }
+
     if(j.has("min_contact_faces")){
         const long long faces=geti("min_contact_faces",3);
         if(faces!=2&&faces!=3) invalid("min_contact_faces","must be 2 or 3");

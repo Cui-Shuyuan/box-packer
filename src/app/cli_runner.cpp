@@ -50,45 +50,6 @@ static void write_error_json(const string& dir, const string& message,
     }
 }
 
-static bool input_requests_layered_engine(const Json& raw) {
-    const Json& search=raw.at("search");
-    if(search.is_obj()) {
-        for(const char* key : {"allow_layers","allow_endpoint_anchor",
-                "first_solution_only","geometric_packing","nominal_three_contacts",
-                "batch_by_part","fitted_contact_bands","fitted_contact_fallback_only",
-                "fixed_support_fallback","improve_after_solution",
-                "rectangular_cavity_filter","root_face_first",
-                "single_side_contact_fallback","critical_z_alignments",
-                "lazy_reuse_workspace","candidate_reuse_probe",
-                "box_aabb_lookahead_prune","layout_graph_clearance_prune",
-                "layout_graph_clearance_target_prune","layout_graph_contact_provenance",
-                "layout_graph_internal_lns","require_horizontal_support",
-                "strict_lid_limit"}) {
-            if(search.has(key)&&search.at(key).b(false)) return true;
-        }
-        for(const char* key : {"min_contact_faces","min_face_overlap_ratio",
-                "min_support_overlap_ratio",
-                "max_anchor_faces_per_part","priority_types",
-                "rank_wide_side_contacts","lazy_candidate_batch",
-                "fixed_floor_support","polynomial_collision",
-                "polynomial_max_degree","polynomial_tolerance_mm",
-                "contour_anchor_min_length_mm","contour_arc_candidate_min_length_mm",
-                "contour_arc_candidate_min_radius_mm","contour_arc_tangent_samples",
-                "contour_circle_contacts","contour_circle_tangent_samples",
-                "largest_remaining_cavity_prune","largest_remaining_cavity_shape_prune",
-                "largest_remaining_cavity_exact_prune","difficulty_type_order",
-                "candidate_order_seed","single_side_contact_fallback_min_depth",
-                "box_aabb_lookahead_horizon","layout_graph_catalog_cache_capacity",
-                "layout_graph_beam_width","layout_graph_max_nodes",
-                "layout_graph_memory_guard_mb","layout_graph_cold_state"}) {
-            if(search.has(key)) return true;
-        }
-    }
-    for(const auto& part : raw.at("parts").a())
-        if(part.at("floor_only").b(false)) return true;
-    return false;
-}
-
 int run_cli(int argc,char**argv){
     CliOptions opts;
     try{opts=parse_cli(argc,argv);}catch(const exception&e){cerr<<e.what()<<"\n";return 2;}

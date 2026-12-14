@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// placement_state.hpp - included inside the face_tiling namespace context.
 // Placement workspaces, cursors and diagnostics.
 struct PlacementWorkspace {
     vector<int> remaining;

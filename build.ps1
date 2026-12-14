@@ -30,7 +30,7 @@ $commonSources = @(
     'src/input/cli.cpp'
 )
 $targets = [ordered]@{
-    'cavity-packer.exe' = @('src/main.cpp', 'src/app/cli_runner.cpp', 'src/face_tiling.cpp', 'src/face_tiling_model.cpp', 'src/face_tiling_contact.cpp', 'src/face_tiling_placement.cpp', 'src/face_tiling_probe.cpp', 'src/face_tiling_hardest_first.cpp', 'src/face_tiling_hardest_branching.cpp', 'src/face_tiling_hardest_context.cpp', 'src/face/layout_graph_search.cpp', 'src/face/layout_graph_search_internal_lns.cpp', 'src/face/layout_graph_search_helpers_1.cpp', 'src/face/layout_graph_search_helpers_2.cpp', 'src/face/layout_graph_search_helpers_3.cpp', 'src/face/layout_graph_search_helpers_4.cpp', 'src/face/layout_graph_search_entry.cpp') + $commonSources
+    'cavity-packer.exe' = @('src/main.cpp', 'src/app/cli_runner.cpp', 'src/face_tiling.cpp', 'src/face_tiling_model.cpp', 'src/face_tiling_contact.cpp', 'src/face_tiling_placement.cpp', 'src/face/layout_graph_search.cpp', 'src/face/layout_graph_search_internal_lns.cpp', 'src/face/layout_graph_search_helpers_1.cpp', 'src/face/layout_graph_search_helpers_2.cpp', 'src/face/layout_graph_search_helpers_3.cpp', 'src/face/layout_graph_search_helpers_4.cpp', 'src/face/layout_graph_search_entry.cpp') + $commonSources
 }
 
 $originalTempPaths = @{}

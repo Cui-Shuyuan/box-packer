@@ -1,4 +1,6 @@
-// Split from face_layout_graph.hpp; included by the umbrella header.
+#pragma once
+
+// layout_graph_task_queue.hpp - included inside the face_tiling namespace context.
 // Concurrent task queue.
 namespace layout_graph_detail {
 struct Task {

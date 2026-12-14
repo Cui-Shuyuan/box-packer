@@ -18,6 +18,15 @@ layered engine when enabled (`true`); presence of the listed numeric/structural
 layered parameters also selects it. A part-level `floor_only: true` selects the
 layered engine as well. `floor_only` is not a `search` option and is rejected
 there. Fitted contour geometry by itself does not select the layered engine.
+Engine selection and option type validation share one option table in
+`src/input/model.cpp`.
+
+Any `layout_graph_*` option requests the single-step layout-graph backend
+inside the layered engine. That backend currently requires
+`geometric_packing: true`, `nominal_three_contacts: true`, and
+`batch_by_part: true`, plus fitted contour features on non-box parts; an
+incompatible combination fails with `INVALID:` rather than silently falling
+back to the legacy layered search.
 
 Search may stop on time exhaustion, an exhausted expandable frontier, a lid
 height <= 0, a configured expansion/memory/resource limit, or an explicit

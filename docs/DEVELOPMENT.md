@@ -81,9 +81,10 @@ diagnostic runs. The layered engine also supports `--debug-profile` and
 - Keep input/result/checkpoint formats stable unless a migration is implemented.
 - Public headers should use explicit `std::` qualification where practical.
   Existing engine-internal headers may use `using namespace std`.
-- Public headers should be self-contained and use `#pragma once`. Files under
-  `src/face/internal/` ending in `.inc` are intentional include-context
-  fragments and are not standalone headers.
+- Public headers should be self-contained and use `#pragma once`. Internal
+  headers under `src/face/internal/` also use `#pragma once`, but follow the
+  engine's include-inside-`face_tiling`-namespace convention; see
+  `docs/ARCHITECTURE.md`. Do not add `.inc` source fragments.
 - Do not add dependencies from `core/` to search-mode headers.
 - Preserve deterministic search objectives and numeric tolerance conventions;
   exact witness coordinates may depend on thread scheduling.

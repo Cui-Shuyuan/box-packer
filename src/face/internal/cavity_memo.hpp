@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// cavity_memo.hpp - included inside the face_tiling namespace context.
 // Cavity memoization and prepared-yaw workspaces.
 struct CavityMemo {
     using Pose = tuple<size_t,size_t,double,double,double>;

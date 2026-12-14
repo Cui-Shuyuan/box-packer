@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// clearance.hpp - included inside the face_tiling namespace context.
 // Clearance screening index and cavity helper types.
 enum class ClearancePruneKind : uint8_t {
     DuplicateEndpoint=0,

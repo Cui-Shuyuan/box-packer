@@ -1,4 +1,6 @@
-// Split from face_layout_graph.hpp; included by the umbrella header.
+#pragma once
+
+// layout_graph_frontier.hpp - included inside the face_tiling namespace context.
 // Node-centric frontier scheduler.
 namespace layout_graph_detail {
 // Node-centric internal frontier.  The frontier owns only node handles; all

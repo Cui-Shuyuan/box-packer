@@ -1,4 +1,6 @@
-// Split from face_layout_graph.hpp; included by the umbrella header.
+#pragma once
+
+// layout_graph_search_utils.hpp - included inside the face_tiling namespace context.
 // Validation, blocker lookup and drop-and-validate helpers.
 namespace layout_graph_detail {
 static vector<int> remaining_counts(const Model& model,const Layout& layout) {

@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// difficulty.hpp - included inside the face_tiling namespace context.
 // Static type-difficulty scoring.
 inline constexpr const char* part_difficulty_metric=
     "0.7 * area_ratio * (minimum_width / diameter) + 0.3 * volume_ratio";

@@ -1,4 +1,6 @@
-// Split from face_layout_graph.hpp; included by the umbrella header.
+#pragma once
+
+// layout_graph_helpers.hpp - included inside the face_tiling namespace context.
 // Common compact keys, memory estimators and producer types.
 namespace layout_graph_detail {
 

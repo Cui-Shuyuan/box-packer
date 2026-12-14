@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// face_model.hpp - included inside the face_tiling namespace context.
 // Layered/contact Model declaration.
 struct Model {
     const Problem& input;

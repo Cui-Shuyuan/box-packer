@@ -131,6 +131,12 @@ void effective_version_inner_capacity(const PartType& part, const Version& versi
                                       double& inner_x, double& inner_y,
                                       double& inner_z, double& capacity_ml);
 SearchConfig parse_search_config(const Json& search);
+// True when the raw input enables the layered/contact engine through a
+// documented search option or a part-level floor_only flag.
+bool input_requests_layered_engine(const Json& raw);
+// True when any layout_graph_* option requests the single-step layout-graph
+// backend inside the layered/contact engine.
+bool search_requests_layout_graph(const Json& search);
 // Validate and read box.max_lid_mm, defaulting to 10 mm when absent.
 double read_box_max_lid_mm(const Json& box_json);
 Problem parse_problem(const Json& raw, const std::string& source_path,

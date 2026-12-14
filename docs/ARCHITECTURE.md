@@ -15,10 +15,12 @@ src/
   core/                JSON, geometry types, curve profiles and predicates
   input/               input model, orientations, contacts and CLI options
   solver/              finite-candidate beam-search pipeline
-  face_tiling*.cpp     layered/contact engine runner and support code
+  face_tiling.cpp      layered/contact engine runner (FaceTilingRunner)
+  face_tiling*.cpp     layered/contact engine support code
   face/                layered/contact engine implementation
     face_layout_graph.hpp       layout-graph declarations + LayoutGraphSearchState
     layout_graph_search*.cpp    split method implementations for the layout graph
+    internal/*.hpp              internal engine headers included in face_tiling scope
 tests/
   integration and focused C++ kernel tests
 tools/
@@ -28,6 +30,25 @@ docs/
 schemas/
   canonical solver-ready input schema
 ```
+
+### Layered engine implementation headers
+
+The files under `src/face/internal/` ending in `.hpp` are normal headers with
+`#pragma once`, included inside the `face_tiling` namespace context:
+
+- `tile_core.hpp`, `tile_forms.hpp`, `clearance.hpp`, `cavity_memo.hpp`,
+  `placement_state.hpp`, `layout_keys.hpp`, `difficulty.hpp`, and
+  `face_model.hpp` declare the layered/contact engine's internal types and
+  helpers.
+- `layout_graph_*.hpp` declare the layout-graph helper types, task queue,
+  frontier, and node model in `layout_graph_detail`.
+- The former `face_tiling::run()` body fragments are now private methods of
+  the `FaceTilingRunner` class in `src/face_tiling.cpp`
+  (`setup`, `search`, `build_result`, `append_graph_result`, `finalize`).
+
+There are no `.inc` source fragments in the repository. New code must use
+normal `.hpp`/`.cpp` files with `#pragma once` and explicit ownership rather
+than textual include fragments.
 
 ## Layering rules
 
@@ -47,7 +68,10 @@ schemas/
    all other inputs to the standard beam engine.
 5. `parse_problem()` converts input parts into `Problem`, `PartType`, `Version`
    and `OrientedShape` objects.
-6. The selected engine runs.
+6. The selected engine runs. Inside the layered/contact engine, any
+   `layout_graph_*` option selects the single-step layout-graph backend; the
+   legacy layered DFS/BFS path remains the default when no graph option is
+   present.
 7. Search writes checkpoints, `result.json` and, depending on the engine,
    `summary.txt`, `local_states.json` and OpenSCAD output.
 

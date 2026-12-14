@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// tile_core.hpp - included inside the face_tiling namespace context.
 // Tile identity, contact graph overlays and core tile types.
 inline vector<Vec2> convex_hull_vertices(const vector<Vec2>& input) {
     vector<Vec2> points=input;

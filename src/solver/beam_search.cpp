@@ -44,11 +44,11 @@ bool verify_solution(const Problem&pb,const vector<Placement>&witness,const Sear
     for(auto&p:witness){used[p.type]++;usedVersion[p.type]=p.version;if(!pb.parts[p.type].versions[p.version].capacity_valid){why="selected adjustable version fails capacity constraints";return false;}}
     for(size_t i=0;i<pb.parts.size();++i)if(used[i]!=pb.parts[i].quantity){why="not all parts of type "+pb.parts[i].id+" are present";return false;}
     sol.total_height=maxTop; sol.lid_height=maxTop-pb.boxH;
-    if(sol.lid_height>10.0+1e-9){why="lid height exceeds 10 mm";return false;}
+    if(sol.lid_height>pb.max_lid_mm+1e-9){why="lid height exceeds the input max_lid_mm limit";return false;}
     sol.geometric_fit=true; sol.content_fit=true; sol.contacts_valid=true;
     Json v(Json::Object{});
     v["passed"]=true; v["bounds_ok"]=true; v["no_collisions"]=true; v["contact_rule_at_insertion"]=true; v["all_parts_present"]=true;
-    v["hard_lid_limit_mm"]=10.0; v["lid_height_within_limit"]=sol.lid_height<=10.0+1e-9;
+    v["hard_lid_limit_mm"]=pb.max_lid_mm; v["lid_height_within_limit"]=sol.lid_height<=pb.max_lid_mm+1e-9;
     sol.validation=v;
     Json ver(Json::Object{});
     for(size_t i=0;i<pb.parts.size();++i){

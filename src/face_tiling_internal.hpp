@@ -73,15 +73,18 @@ inline constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/
 #include "face/face_contact_events.hpp"
 #include "face/face_profile.hpp"
 
-// The engine's internal declarations are kept in namespace face_tiling and are
-// split into bounded include segments.  These .inc files are not standalone.
-#include "face/internal/face_internal_01_tile_core.inc"
-#include "face/internal/face_internal_02_tile_forms.inc"
-#include "face/internal/face_internal_03_clearance.inc"
-#include "face/internal/face_internal_04_cavity_memo.inc"
-#include "face/internal/face_internal_05_placement.inc"
-#include "face/internal/face_internal_06_keys.inc"
-#include "face/internal/face_internal_07_difficulty.inc"
-#include "face/internal/face_internal_08_model.inc"
+// Engine internal declarations are normal headers included inside the
+// face_tiling namespace; each header expects that include context.
+#include "face/internal/tile_core.hpp"
+#include "face/internal/tile_forms.hpp"
+#include "face/internal/clearance.hpp"
+#include "face/internal/cavity_memo.hpp"
+#include "face/internal/placement_state.hpp"
+#include "face/internal/layout_keys.hpp"
+#include "face/internal/difficulty.hpp"
+#include "face/internal/face_model.hpp"
+
+// Minimal placement serializer shared by result diagnostics and graph audits.
+Json probe_tile_json(const Model& model,const Tile& tile);
 
 } // namespace face_tiling

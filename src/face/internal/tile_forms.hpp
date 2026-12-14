@@ -1,4 +1,6 @@
-// Split from face_tiling_internal.hpp; included inside namespace face_tiling.
+#pragma once
+
+// tile_forms.hpp - included inside the face_tiling namespace context.
 // Tile/Form geometry and prepared contact surfaces.
 struct Tile {
     size_t type;

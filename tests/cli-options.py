@@ -197,7 +197,51 @@ def main():
         assert completed.returncode == 0, (completed.returncode, completed.stderr)
         assert (output / "result.json").is_file(), output
 
-    print("retired startup options rejected; --seed is numeric-only; strict search/canonical/legacy input validation passed")
+        # A disabled layered boolean must not select the layered engine, while
+        # an enabled feature or a layout_graph_* option must not silently fall
+        # back to standard beam search.
+        disabled_boolean = json.loads(json.dumps(canonical))
+        disabled_boolean["search"] = {"geometric_packing": False, "threads": 1, "time_budget_sec": 1}
+        completed, output = invoke("layered-boolean-disabled", disabled_boolean,
+                                   ("--no-checkpoint", "--no-scad", "--time", "1"))
+        assert completed.returncode == 0, (completed.returncode, completed.stderr)
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert result["schema"] == "cavity-packer-result/v1", result.get("schema")
+
+        layered_feature = json.loads(json.dumps(canonical))
+        layered_feature["search"] = {"allow_layers": True, "threads": 1, "time_budget_sec": 1}
+        completed, output = invoke("layered-feature", layered_feature,
+                                   ("--no-checkpoint", "--no-scad", "--time", "1"))
+        assert completed.returncode == 0, (completed.returncode, completed.stderr)
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert result["schema"] == "face-tiling/v1", result.get("schema")
+
+        graph_input = json.loads(json.dumps(canonical))
+        graph_input["search"] = {
+            "allow_layers": True,
+            "min_contact_faces": 3,
+            "first_solution_only": True,
+            "geometric_packing": True,
+            "nominal_three_contacts": True,
+            "batch_by_part": True,
+            "layout_graph_height_repair": True,
+            "time_budget_sec": 1,
+        }
+        completed, output = invoke("layout-graph-feature", graph_input,
+                                   ("--no-checkpoint", "--no-scad", "--threads", "1", "--time", "1"))
+        assert completed.returncode == 0, (completed.returncode, completed.stderr)
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert result["schema"] == "face-tiling/v1", result.get("schema")
+        assert "layout_graph_search" in result, sorted(result)
+        assert "contact_groups" in result, sorted(result)
+
+        graph_without_required = json.loads(json.dumps(canonical))
+        graph_without_required["search"] = {"layout_graph_height_repair": True}
+        completed, output = invoke("layout-graph-missing-requirements", graph_without_required)
+        assert completed.returncode == 2, (completed.returncode, completed.stderr)
+        assert "INVALID: layout_graph_* search options require" in completed.stderr, completed.stderr
+
+    print("retired startup options rejected; --seed is numeric-only; strict search/canonical/legacy input validation and engine selection passed")
 
 
 if __name__ == "__main__":

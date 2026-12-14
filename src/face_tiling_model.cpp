@@ -1350,6 +1350,31 @@ Key Model::key(const Layout& boxes) const{
         return layout_key(boxes,width,depth,symmetry);
     }
 
+Json probe_tile_json(const Model& model,const Tile& tile) {
+    Json out(Json::Object{});
+    out["type_id"]=model.input.parts[tile.type].id;
+    out["z_mm"]=tile.z;
+    out["height_mm"]=tile.height;
+    out["top_mm"]=tile.top();
+    out["bbox_mm"]=Json::Array{tile.lo.x,tile.lo.y,tile.hi.x,tile.hi.y};
+    if (tile.has_profile_pose) {
+        out["form_index"]=static_cast<int64_t>(tile.profile_form_index);
+        out["rotation_deg"]=atan2(tile.profile_s,tile.profile_c)*180.0/PI;
+        out["position_mm"]=Json::Array{tile.profile_origin.x,tile.profile_origin.y,tile.z};
+    }
+    Json outer(Json::Array{});
+    for (Vec2 point : tile.poly().outer) outer.push_back(Json::Array{point.x,point.y});
+    out["outer_mm"]=move(outer);
+    Json holes(Json::Array{});
+    for (const auto& ring : tile.poly().holes) {
+        Json h(Json::Array{});
+        for (Vec2 point : ring) h.push_back(Json::Array{point.x,point.y});
+        holes.push_back(move(h));
+    }
+    if (!holes.a().empty()) out["holes_mm"]=move(holes);
+    return out;
+}
+
 } // namespace face_tiling
 
 #include "face/face_localization.hpp"

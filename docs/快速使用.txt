@@ -14,6 +14,11 @@
   注意：part geometry 里只有 fitted contour_features 并不会自动触发 layered
   engine；floor_only 必须写在 part 上，不能写在 search 里。
 
+  在 layered engine 内，任何 layout_graph_* 字段会启用单步布局图搜索后端。
+  该后端需要同时开启 geometric_packing、nominal_three_contacts 和
+  batch_by_part（非 box 零件还需要 fitted contour features）；缺少前置条件时
+  会报 INVALID，不会静默退回标准 beam search。
+
 输出目录：
   标准 Beam Search 默认输出：
     result.json       完整方案和搜索统计
