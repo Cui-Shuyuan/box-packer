@@ -132,6 +132,7 @@ bool LayoutGraphSearchState::record_solution(const Layout& floating,Layout settl
                 cerr<<"incumbent_persist_failed: "<<error.what()<<endl;
             }
         }
+        if (!result.found) result.first_solution_sec=elapsed_seconds();
         result.found=true;
         result.zero_lid_reached=closes_lid;
         result.solution=move(settled);
@@ -154,6 +155,7 @@ bool LayoutGraphSearchState::record_solution(const Layout& floating,Layout settl
         }
         if (model.improve_after_solution)
             result.improvements.push_back({elapsed_seconds(),lid,result.solution});
+        if (report_progress) report_progress(result);
         cout<<"layout_graph_incumbent parts="<<floating.size()<<" lid_lift_mm="<<lid
             <<" seconds="<<elapsed_seconds()<<endl;
         if(event_log.enabled) {
@@ -504,8 +506,7 @@ pair<shared_ptr<Node>,bool> LayoutGraphSearchState::register_node(Layout layout,
                     // edges.  Count each undirected pair once.
                     const size_t lo=min(node->id,neighbor->id);
                     const size_t hi=max(node->id,neighbor->id);
-                    static thread_local set<pair<size_t,size_t>> counted;
-                    if (counted.insert({lo,hi}).second) ++result.single_step_move_edges;
+                    if (counted_move_edges.emplace(lo,hi).second) ++result.single_step_move_edges;
                 }
             }
         }

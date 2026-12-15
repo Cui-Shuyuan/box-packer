@@ -11,7 +11,9 @@ LayoutGraphSearchState::LayoutGraphSearchState(
       seed_layout(seed_layout_),output_dir(output_dir_),
       graph_config(model.input.cfg.extra),policy(model.input.cfg.extra) {}
 
-LayoutGraphSearchResult LayoutGraphSearchState::run() {
+LayoutGraphSearchResult LayoutGraphSearchState::run(GraphProgress on_progress) {
+    HydrationCache cache;
+    report_progress=move(on_progress);
     initialize();
     if(internal_lns_enabled) run_internal_lns();
     else if(strict_layer_barrier) run_strict_layer_barrier();
@@ -805,6 +807,10 @@ incumbent_files_written = 0;
             numeric_limits<size_t>::max(),numeric_limits<size_t>::max(),
             numeric_limits<size_t>::max(),true,nullptr);
         if (!root) throw runtime_error("layout graph root failed validation");
+        // A saved seed can be a dead end. Keep alternative first moves available.
+        if (seed_layout && !seed_layout->empty() && !stop.load())
+            register_node({},"root",nullptr,numeric_limits<size_t>::max(),
+                          numeric_limits<size_t>::max(),numeric_limits<size_t>::max(),true,nullptr);
     }
 
 

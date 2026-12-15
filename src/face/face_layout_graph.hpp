@@ -12,6 +12,8 @@
 #include "face/internal/layout_graph_frontier.hpp"
 #include "face/internal/layout_graph_search_utils.hpp"
 
+using GraphProgress = function<void(const LayoutGraphSearchResult&)>;
+
 namespace layout_graph_detail {
 inline thread_local std::vector<Task>* worker_local_task_buffer=nullptr;
 inline thread_local const Node* worker_local_node=nullptr;
@@ -28,7 +30,7 @@ public:
         Clock::time_point started,
         const Layout* seed_layout,
         const string& output_dir);
-    LayoutGraphSearchResult run();
+    LayoutGraphSearchResult run(GraphProgress on_progress);
 
 private:
     const Model& model;
@@ -44,6 +46,7 @@ private:
     // Shared search state.  These were local variables of the former
     // monolithic layout_graph_search() function.
     LayoutGraphSearchResult result;
+    GraphProgress report_progress;
     GraphEventLogger event_log;
     atomic<bool> stop{false};
     exception_ptr worker_error;
@@ -161,6 +164,7 @@ private:
     unordered_set<const Node*> strict_active;
     unordered_set<const Node*> strict_expanded;
     mutex index_mu,state_mu,audit_mu,event_mu;
+    set<pair<size_t,size_t>> counted_move_edges;
     mutex result_mu;
     unique_ptr<TaskQueue> queue;
     unique_ptr<NodeFrontier> node_frontier;
@@ -462,4 +466,4 @@ LayoutGraphSearchResult layout_graph_search(
         const Model& model,GlobalVisited& visited,chrono::steady_clock::time_point deadline,
         int threads,size_t initial_placed,const Layout& initial_best,
         chrono::steady_clock::time_point started,const Layout* seed_layout=nullptr,
-        const string& output_dir=string());
+        const string& output_dir=string(),GraphProgress on_progress={});

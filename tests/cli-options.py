@@ -71,6 +71,9 @@ def main():
         text=True, timeout=10)
     assert numeric_seed.returncode == 2, numeric_seed
     assert "bad numeric value for --seed" in numeric_seed.stderr, numeric_seed.stderr
+    for flag, value in (("--threads", "2x"), ("--time", "nan"), ("--time", "1s")):
+        bad = subprocess.run([str(binary), flag, value], capture_output=True, text=True, timeout=10)
+        assert bad.returncode == 2 and "bad numeric value" in bad.stderr, bad
 
     scratch = ROOT / ".build-tmp"
     scratch.mkdir(exist_ok=True)
@@ -234,6 +237,43 @@ def main():
         assert result["schema"] == "face-tiling/v1", result.get("schema")
         assert "layout_graph_search" in result, sorted(result)
         assert "contact_groups" in result, sorted(result)
+        assert not (output / "checkpoint.bin").exists()
+
+        graph_args = ("--threads", "1", "--time", "2", "--checkpoint-every-sec", "0.001")
+        completed, output = invoke("graph-default", graph_input, graph_args)
+        assert completed.returncode == 0, completed.stderr
+        checkpoint = output / "checkpoint.bin"
+        assert checkpoint.is_file()
+        original = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert original["summary"]["engine"] == "layout_graph"
+        assert original["summary"]["solution_count"] == 1
+        assert original["summary"]["lid_lift_mm"] == 0
+        assert (output / "result.scad").read_text().startswith("Show = 1;")
+        resume = (*graph_args, "--resume", str(checkpoint))
+        completed, output = invoke("graph-resumed", graph_input, resume)
+        assert completed.returncode == 0, completed.stderr
+        restored = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert restored["search_start"]["parts"] == 1
+        assert restored["solution_heights_mm"] == original["solution_heights_mm"]
+        assert restored["summary"]["first_solution_sec"] == original["summary"]["first_solution_sec"]
+        changed = {**graph_input, "box": {"inner_size_mm": [90, 90, 40]}}
+        completed, _ = invoke("graph-mismatch", changed, resume)
+        assert completed.returncode == 4 and "hash mismatch" in completed.stderr, completed
+
+        partial = json.loads(json.dumps(graph_input))
+        partial["parts"][0]["quantity"] = 12
+        partial["search"]["layout_graph_max_nodes"] = 5
+        completed, output = invoke("graph-partial", partial, graph_args)
+        assert completed.returncode == 0, completed.stderr
+        summary = json.loads((output / "result.json").read_text(encoding="utf-8"))["summary"]
+        assert 0 < summary["max_placed"] < 12 and summary["solution_count"] == 0, summary
+        assert summary["height_mm"] is None and summary["first_solution_sec"] is None
+        completed, output = invoke("graph-partial-resume", partial,
+                                   (*graph_args, "--resume", str(output / "checkpoint.bin")))
+        assert completed.returncode == 0, completed.stderr
+        resumed = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        assert resumed["search_start"]["parts"] == summary["max_placed"]
+        assert resumed["max_placed"] >= summary["max_placed"]
 
         graph_without_required = json.loads(json.dumps(canonical))
         graph_without_required["search"] = {"layout_graph_height_repair": True}

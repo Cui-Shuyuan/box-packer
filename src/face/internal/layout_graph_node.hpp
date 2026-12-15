@@ -3,6 +3,23 @@
 // layout_graph_node.hpp - included inside the face_tiling namespace context.
 // Persistent graph node and retry metadata.
 namespace layout_graph_detail {
+struct Node;
+
+// Keep the cache on the search/worker stack. MinGW can release emulated TLS
+// storage before running C++ destructors on a terminating worker thread.
+struct HydrationCache {
+    inline static thread_local HydrationCache* current=nullptr;
+    HydrationCache* previous=current;
+    unordered_map<const Node*,shared_ptr<const Layout>> entries;
+    deque<const Node*> order;
+    static constexpr size_t capacity=24;
+
+    HydrationCache() { current=this; }
+    ~HydrationCache() { current=previous; }
+    HydrationCache(const HydrationCache&)=delete;
+    HydrationCache& operator=(const HydrationCache&)=delete;
+};
+
 struct Node {
     CompactLayout compact_layout;
     Key key;
@@ -146,12 +163,7 @@ struct Node {
         return hydrated;
     }
     const Layout& layout() const {
-        struct HydrationCache {
-            unordered_map<const Node*,shared_ptr<const Layout>> entries;
-            deque<const Node*> order;
-            const size_t capacity=24;
-        };
-        static thread_local HydrationCache cache;
+        auto& cache=*HydrationCache::current;
         auto found=cache.entries.find(this);
         if(found==cache.entries.end()) {
             auto hydrated=make_shared<Layout>(layout_uncached());

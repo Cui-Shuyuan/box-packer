@@ -1,5 +1,6 @@
 // CLI entry and orchestration for the layered/contact face-tiling engine.
 #include "face_tiling_internal.hpp"
+#include "solver/result_output.hpp"
 
 namespace face_tiling {
 // The implementation headers below are written for inclusion inside this
@@ -8,6 +9,7 @@ namespace face_tiling {
 #include "face/single_step_layout_index.hpp"
 #include "face/face_layout_graph.hpp"
 #include "face/face_checkpoint.hpp"
+#include "face/graph_checkpoint.hpp"
 
 namespace {
 
@@ -50,6 +52,8 @@ private:
     Clock::time_point deadline{};
     Clock::duration checkpoint_interval{};
     double runtime=0;
+    double first_solution_sec=-1;
+    size_t best_solution_id=0;
 
     ostringstream preview;
     double lowest_top=numeric_limits<double>::infinity();
@@ -148,7 +152,14 @@ private:
         if (opts.debug_profile && !first_only)
             throw runtime_error("INVALID: --debug-profile requires face-tiling depth-first search");
         auto& [pending,next,deepest_partial,discovered,expanded,duplicate,match_count,max_placed,prior_seconds,cursors]=state;
-        if (!opts.resume.empty()) {
+        if (layout_graph_mode) {
+            pending.clear();
+            if (!opts.resume.empty()) {
+                deepest_partial=graph_checkpoint::read(opts.resume,model,prior_seconds,first_solution_sec);
+                max_placed=deepest_partial.size();
+                cout<<"checkpoint_restored graph_seed_parts="<<max_placed<<endl;
+            }
+        } else if (!opts.resume.empty()) {
             const auto read_started=Clock::now();
             face_checkpoint::read(opts.resume,model,state);
             if (opts.debug_profile) checkpoint_read_seconds=chrono::duration<double>(Clock::now()-read_started).count();
@@ -170,7 +181,47 @@ private:
         if (opts.debug_profile) cout<<"debug_profile_enabled exclusive_worker_timings=1"<<endl;
     }
 
+    void search_graph() {
+        auto next_save=start+checkpoint_interval;
+        auto snapshot=[&](const LayoutGraphSearchResult& graph) {
+            if (graph.found && first_solution_sec<0)
+                first_solution_sec=state.elapsed+graph.first_solution_sec;
+            graph_checkpoint::write(checkpoint,model,graph,elapsed(),first_solution_sec);
+            ++checkpoint_write_count;
+        };
+        GraphProgress progress;
+        if (!checkpoint.empty() && checkpoint_interval>Clock::duration::zero()) {
+            // Graph progress callbacks are serialized by the graph state mutex.
+            progress=[&](const LayoutGraphSearchResult& graph) {
+                if (Clock::now()<next_save) return;
+                try {
+                    snapshot(graph);
+                } catch (const exception& error) {
+                    cerr<<"checkpoint_autosave_failed: "<<error.what()<<endl;
+                }
+                next_save=Clock::now()+checkpoint_interval;
+            };
+        }
+        const Layout* seed=opts.resume.empty() ? nullptr : &state.deepest;
+        graph_search_result=layout_graph_search(model,state.discovered,deadline,threads,
+            state.max_placed,state.deepest,start,seed,opts.output,move(progress));
+        auto& graph=*graph_search_result;
+        graph.seed_file=opts.resume;
+        if (graph.found && first_solution_sec<0)
+            first_solution_sec=state.elapsed+graph.first_solution_sec;
+        state.expanded=graph.expanded;
+        state.duplicates=graph.duplicate_edges;
+        state.equations=graph.equations;
+        state.max_placed=graph.max_placed;
+        state.deepest=graph.best_layout;
+        if (graph.found && !model.improve_after_solution)
+            state.next.emplace(model.key(graph.solution),graph.solution);
+        runtime=elapsed();
+        if (!checkpoint.empty()) snapshot(graph);
+    }
+
     void search() {
+        if (layout_graph_mode) return search_graph();
         auto& [pending,next,deepest_partial,discovered,expanded,duplicate,match_count,max_placed,prior_seconds,cursors]=state;
         auto boundary_score=[&](const Tile& tile) {
             bool near=tile.third_gap && *tile.third_gap<=model.contact_tol+geometric_epsilon;
@@ -183,23 +234,7 @@ private:
             return tuple{group_contacts,-group_gap,type_rank,near,-near_gap,tile.preferred_side_contacts,-tile.z,
                          poly_area_abs(tile.poly()),tile.side_overlap_score};
         };
-        if (model.layout_graph_search) {
-            // The contact-group main search is a layout graph. It starts from the
-            // empty box, keeps generator cursors for unfinished nodes, and can
-            // re-open any placed part (including the first one).
-            graph_search_result=layout_graph_search(model,discovered,deadline,threads,
-                max_placed,deepest_partial,Clock::now(),nullptr,opts.output);
-            expanded+=graph_search_result->expanded;
-            duplicate+=graph_search_result->duplicate_edges;
-            match_count+=graph_search_result->equations;
-            max_placed=max(max_placed,graph_search_result->max_placed);
-            if (graph_search_result->best_layout.size()>deepest_partial.size())
-                deepest_partial=graph_search_result->best_layout;
-            if (graph_search_result->found) {
-                Key key=model.key(graph_search_result->solution);
-                next.emplace(move(key),graph_search_result->solution);
-            }
-        } else if (first_only && (next.empty() || model.improve_after_solution) && !pending.empty()) {
+        if (first_only && (next.empty() || model.improve_after_solution) && !pending.empty()) {
             double incumbent=numeric_limits<double>::infinity();
             if (model.improve_after_solution)
                 for (const auto& [key,layout] : next) incumbent=min(incumbent,layout_height(layout));
@@ -217,6 +252,10 @@ private:
             dfs=search_first(model,discovered,pending,cursors,max_placed,threads,deadline,boundary_score,incumbent,
                              checkpoint_interval,deferred,opts.debug_profile,save_progress);
             for (auto& worker : dfs.workers) {
+                if (worker.first_solution_at) {
+                    const double seconds=prior_seconds+chrono::duration<double>(*worker.first_solution_at-start).count();
+                    if (first_solution_sec<0 || seconds<first_solution_sec) first_solution_sec=seconds;
+                }
                 expanded+=worker.expanded;
                 duplicate+=worker.duplicates;
                 match_count+=worker.equations;
@@ -228,7 +267,7 @@ private:
                 }
             }
         }
-        if (!first_only && !model.layout_graph_search) while (!pending.empty() && Clock::now()<deadline) {
+        if (!first_only) while (!pending.empty() && Clock::now()<deadline) {
             const auto checkpoint_at=checkpoint_interval==Clock::duration::zero()
                 ? Clock::time_point::max() : Clock::now()+checkpoint_interval;
             atomic<size_t> work{0};
@@ -254,6 +293,8 @@ private:
                         children.emplace_back(model.key(layout),move(layout));
                     }
                     lock_guard lock(output);
+                    if (first_solution_sec<0 && !children.empty() && children.front().second.size()==model.quantity)
+                        first_solution_sec=elapsed();
                     for (auto& [key,layout] : children)
                         if (!next.try_emplace(move(key),move(layout)).second) ++duplicate;
                     finished[i]=!interrupted;
@@ -303,7 +344,6 @@ private:
         Json solutions(Json::Array{});
         preview.str("");
         preview.clear();
-        preview<<"Show = 1;\n";
         preview<<"color([.6,.7,.85,.35]) translate([0,0,-.4]) cube(["
                <<model.width<<","<<model.depth<<",.4]);\n";
         const array<const char*,7> colors={"#ca5c45","#326da2","#db9c30","#459984","#805cb1","#e1af62","#79ab49"};
@@ -314,7 +354,10 @@ private:
             if (layout.size()!=model.quantity) return;
             double top=0;
             for (const auto& tile : layout) top=max(top,tile.top());
-            lowest_top=min(lowest_top,top);
+            if (top<lowest_top) {
+                lowest_top=top;
+                best_solution_id=solutions.a().size()+1;
+            }
             if (top<=pb.boxH+geometric_epsilon) ++closed_count;
             layout_heights.push_back(top);
             solutions.push_back(model.encode(layout));
@@ -1041,10 +1084,14 @@ private:
             result["solution_world_heights_mm"]=move(world_heights);
         }
         result["stop_reason"]=status;
+        result["summary"]=make_run_summary(layout_graph_mode ? "layout_graph" : "face_tiling",
+            status,runtime,first_solution_sec,state.max_placed,found,best_solution_id,lowest_top,
+            result.at("lid_lift_mm").n());
         if (!found && !deepest_partial.empty()) result["deepest_partial"]=model.encode(deepest_partial);
         write_text_atomic((fs::path(opts.output)/"result.json").string(),json_dump(result,2));
         if (!opts.no_scad && pb.cfg.produce_scad)
-            write_text_atomic((fs::path(opts.output)/"preview.scad").string(),preview.str());
+            publish_scad(opts.output,"Show = "+to_string(best_solution_id)+";\n"+preview.str());
+        else publish_scad(opts.output,{});
         cout<<"status="<<status<<"\nlayouts="<<found<<"\nface_equation_checks="<<match_count<<"\nruntime_sec="<<runtime<<"\n";
         return 0;
     }

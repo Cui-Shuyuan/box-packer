@@ -268,6 +268,7 @@ struct DfsWorker {
     vector<SearchTask> local;
     Layout deepest;
     optional<Layout> solution;
+    optional<chrono::steady_clock::time_point> first_solution_at;
     uint64_t expanded=0, duplicates=0, equations=0, registered=0, batches=0, backtracks=0;
     uint64_t same_depth_switches=0, yielded_batches=0;
     vector<uint64_t> part_batches;
@@ -361,6 +362,7 @@ static DfsResult search_first(const Model& model,GlobalVisited& visited,vector<L
         --parked;
     };
     auto record_solution=[&](DfsWorker& worker,Layout& layout) {
+        if (!worker.first_solution_at) worker.first_solution_at=Clock::now();
         if (!model.improve_after_solution) {
             if (!stop.exchange(true)) {
                 worker.solution=move(layout);
@@ -900,6 +902,7 @@ struct LayoutGraphNeighborResume {
 
 struct LayoutGraphSearchResult {
     bool found=false;
+    double first_solution_sec=-1;
     bool zero_lid_reached=false;
     bool timed_out=false;
     bool exhausted=false;

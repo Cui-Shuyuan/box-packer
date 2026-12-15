@@ -330,10 +330,15 @@ inline constexpr std::size_t geometry_cache_max_bytes=24u*1024u*1024u;
 inline constexpr std::size_t full_line_cache_max_entries=8;
 inline constexpr std::size_t full_line_cache_max_bytes=32u*1024u*1024u;
 
-inline thread_local GeometryLru g_cavity_geometry_cache(
-    geometry_cache_max_entries,geometry_cache_max_bytes);
-inline thread_local FullLineLru g_full_line_localization_cache(
-    full_line_cache_max_entries,full_line_cache_max_bytes);
+// Function-local initialization avoids duplicate TLS initializers on MinGW.
+inline GeometryLru& geometry_cache() {
+    static thread_local GeometryLru cache(geometry_cache_max_entries,geometry_cache_max_bytes);
+    return cache;
+}
+inline FullLineLru& full_line_cache() {
+    static thread_local FullLineLru cache(full_line_cache_max_entries,full_line_cache_max_bytes);
+    return cache;
+}
 inline thread_local LocalizationCacheStats g_cavity_localization_cache_stats;
 
 inline double elapsed_ms(std::chrono::steady_clock::time_point start) {
@@ -369,8 +374,8 @@ inline void record_bypass(double compute_ms,double localization_ms) {
 } // namespace detail
 
 inline LocalizationCacheSnapshot cavity_localization_cache_snapshot() {
-    const auto geometry=detail::g_cavity_geometry_cache.snapshot();
-    const auto lines=detail::g_full_line_localization_cache.snapshot();
+    const auto geometry=detail::geometry_cache().snapshot();
+    const auto lines=detail::full_line_cache().snapshot();
     LocalizationCacheSnapshot value;
     value.hits=detail::g_cavity_localization_cache_stats.hits;
     value.misses=detail::g_cavity_localization_cache_stats.misses;
@@ -395,8 +400,8 @@ inline LocalizationCacheSnapshot cavity_localization_cache_snapshot() {
 }
 
 inline void cavity_localization_cache_clear() {
-    detail::g_cavity_geometry_cache.clear();
-    detail::g_full_line_localization_cache.clear();
+    detail::geometry_cache().clear();
+    detail::full_line_cache().clear();
     detail::g_cavity_localization_cache_stats=LocalizationCacheStats{};
 }
 
@@ -567,7 +572,7 @@ inline LineLocalizationResult localize_support_lines_by_inscribed_cavity(
                 std::hash<GeometryCacheKey>{}(sorted_key),
                 solids.size(),moving.size());
         }
-        preparation=detail::g_cavity_geometry_cache.get(geometry_key);
+        preparation=detail::geometry_cache().get(geometry_key);
         lookup_ms=detail::elapsed_ms(lookup_start);
     } catch (...) {
         // Cache key construction/lookup failure falls back to the complete
@@ -583,7 +588,7 @@ inline LineLocalizationResult localize_support_lines_by_inscribed_cavity(
         try {
             const auto full_lookup_start=std::chrono::steady_clock::now();
             const FullLineCacheLookupKey lookup_key{geometry_key,all_lines};
-            full_line_result=detail::g_full_line_localization_cache.get(lookup_key);
+            full_line_result=detail::full_line_cache().get(lookup_key);
             lookup_ms+=detail::elapsed_ms(full_lookup_start);
         } catch (...) {
             full_line_result.reset();
@@ -601,7 +606,7 @@ inline LineLocalizationResult localize_support_lines_by_inscribed_cavity(
         if (result.used && !budget.expired()) {
             const auto store_start=std::chrono::steady_clock::now();
             try {
-                detail::g_full_line_localization_cache.put(
+                detail::full_line_cache().put(
                     FullLineCacheKey{geometry_key,all_lines},result);
             } catch (...) {
                 // Cache insertion is best-effort and never changes the result.
@@ -624,9 +629,9 @@ inline LineLocalizationResult localize_support_lines_by_inscribed_cavity(
     if (cacheable) {
         const auto store_start=std::chrono::steady_clock::now();
         try {
-            detail::g_full_line_localization_cache.put(
+            detail::full_line_cache().put(
                 FullLineCacheKey{geometry_key,all_lines},result);
-            detail::g_cavity_geometry_cache.put(
+            detail::geometry_cache().put(
                 std::move(geometry_key),std::move(computed_preparation));
         } catch (...) {
             // Cache insertion is best-effort and never changes the result.

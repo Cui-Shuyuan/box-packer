@@ -589,7 +589,7 @@ void LayoutGraphSearchState::node_frontier_worker(size_t) {
 }
 
 void LayoutGraphSearchState::worker(size_t) {
-
+        HydrationCache cache;
         if(use_node_frontier) {
             node_frontier_worker(0);
             return;

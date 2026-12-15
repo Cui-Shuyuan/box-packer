@@ -62,6 +62,7 @@ static SearchConfig restore_full_checkpoint(const Json&cj,const Problem&pb,const
     SearchConfig cfg=parse_search_config(cj.at("config"));apply_runtime_overrides(cfg,opts);
     load_stats(cj.at("statistics"),stats);
     run.accumulated_time_sec=cj.at("search_time_sec").n(0);
+    run.first_solution_sec=cj.at("first_solution_sec").n(-1);
     run.status=cj.at("search_status").s("running");
     run.search_complete=cj.at("search_complete").b(false);
     run.frontier_exhausted=cj.at("frontier_exhausted").b(false);
@@ -144,6 +145,7 @@ int run_standard_search(Problem& pb, const CliOptions& opts,
     Json loc(Json::Object{});loc["schema"]="cavity-packer-local-states/v1";loc["local_states"]=result["local_states"];loc["statistics"]=result["statistics"];write_text_atomic((fs::path(outdir)/"local_states.json").string(),json_dump(loc,2));
     write_human_summary(pb,cfg,stats,run,run.accumulated_time_sec,outdir,checkpointPath,resumeInfo);
     if(cfg.produce_scad)write_scad_outputs(pb,run,outdir);
+    else publish_scad(outdir,{});
     cout<<"status="<<run.status<<"\n";
     cout<<"complete_schemes_found="<<run.solutions.size()<<"\n";
     cout<<"unique_states="<<stats.uniqueStates.load()<<" duplicate_hits="<<stats.duplicateHits.load()<<"\n";

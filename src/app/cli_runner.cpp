@@ -23,16 +23,15 @@ static int exit_code_for_error(const string& message) {
     return 1;
 }
 
-static int finalize_scad_result(int result_code, const string& outdir) {
-    if (result_code != 0) return result_code;
-    const auto preview = fs::path(outdir) / "preview.scad";
-    const auto result_scad = fs::path(outdir) / "result.scad";
-    error_code error;
-    if (fs::exists(preview, error)) {
-        fs::copy_file(preview, result_scad, fs::copy_options::overwrite_existing);
-        cout << "scad=" << result_scad.string() << "\n";
+static void clear_previous_error(const fs::path& path) {
+    if (!fs::is_regular_file(path)) return;
+    Json error;
+    try {
+        error=parse_json_file(path.string());
+    } catch (const runtime_error&) {
+        return;
     }
-    return result_code;
+    if (error.at("schema").s()=="cavity-packer-error/v1") fs::remove(path);
 }
 
 static void write_error_json(const string& dir, const string& message,
@@ -71,11 +70,11 @@ int run_cli(int argc,char**argv){
             opts.checkpoint);
 
         Problem pb=parse_problem(raw,opts.input,!use_layered_engine);
-        if(use_layered_engine) {
-            const int result_code=face_tiling::run(pb,opts,checkpointPath);
-            return finalize_scad_result(result_code,outdir);
-        }
-        return finalize_scad_result(run_standard_search(pb,opts,checkpointPath),outdir);
+        const int result_code=use_layered_engine
+            ? face_tiling::run(pb,opts,checkpointPath)
+            : run_standard_search(pb,opts,checkpointPath);
+        if (result_code==0) clear_previous_error(fs::path(outdir)/"error.json");
+        return result_code;
     }catch(const exception&e){
         const string msg=e.what();
         write_error_json(outdir,msg,opts.input);

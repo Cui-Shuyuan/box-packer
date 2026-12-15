@@ -9,11 +9,77 @@
 
 #include <cmath>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 using namespace std;
+
+static Json peak_memory_mib() {
+#if defined(__linux__)
+    rusage usage{};
+    if (getrusage(RUSAGE_SELF,&usage)==0) return usage.ru_maxrss/1024.0;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(),&counters,sizeof(counters)))
+        return counters.PeakWorkingSetSize/(1024.0*1024.0);
+#endif
+    return nullptr;
+}
+
+Json make_run_summary(const string& engine,const string& status,double elapsed,
+                      double first_solution,size_t max_placed,size_t solutions,
+                      size_t best_id,double height,double lift) {
+    return Json::Object{
+        {"engine",engine},{"status",status},{"elapsed_sec",elapsed},
+        {"first_solution_sec",solutions && first_solution>=0 ? Json(first_solution) : Json(nullptr)},
+        {"peak_memory_mib",peak_memory_mib()},{"max_placed",max_placed},
+        {"solution_count",solutions},{"best_solution_id",solutions ? Json(best_id) : Json(nullptr)},
+        {"height_mm",solutions ? Json(height) : Json(nullptr)},
+        {"lid_lift_mm",solutions ? Json(max(0.,lift)) : Json(nullptr)}
+    };
+}
+
+void publish_scad(const string& dir,const string& scene) {
+    const auto result=fs::path(dir)/"result.scad";
+    const auto preview=fs::path(dir)/"preview.scad";
+    if (scene.empty()) {
+        for (const auto& path : {preview,result}) {
+            if (!fs::is_regular_file(path)) continue;
+            ifstream input(path);
+            string header,second;
+            getline(input,header);
+            getline(input,second);
+            input.close();
+            if (header.starts_with("// Direct-open cavity-packer layout preview.") ||
+                (header.starts_with("Show = ") &&
+                 second.starts_with("color([.6,.7,.85,.35]) translate([0,0,-.4]) cube(")))
+                fs::remove(path);
+        }
+        return;
+    }
+    write_text_atomic(preview.string(),scene);
+    write_text_atomic(result.string(),scene);
+    cout<<"scad="<<result.string()<<"\n";
+}
+
+static size_t best_solution_index(const SearchRunState& run) {
+    size_t best=0;
+    for(size_t i=1;i<run.solutions.size();++i)
+        if(run.solutions[i].total_height+1e-9<run.solutions[best].total_height)best=i;
+    return best;
+}
 
 static string state_status_statement(const string&status,bool searchComplete,size_t nsol){
     if(nsol>0)return "Complete schemes were found by a heuristic search. They are geometrically validated candidates, not a global-optimality proof.";
@@ -208,13 +274,15 @@ Json make_result_json(const Problem&pb,const SearchConfig&cfg,const Stats&stats,
     j["solutions"]=Json(Json::Array{});
     int idx=1;for(auto&s:run.solutions)j["solutions"].push_back(solution_to_json(pb,s,idx++));
     if(!run.solutions.empty()){
-        size_t best=0;
-        for(size_t i=1;i<run.solutions.size();++i)
-            if(run.solutions[i].total_height+1e-9<run.solutions[best].total_height)best=i;
+        const size_t best=best_solution_index(run);
         j["best_solution_id"]=(int64_t)(best+1);
         j["best_total_height_mm"]=run.solutions[best].total_height;
         j["best_lid_height_mm"]=run.solutions[best].lid_height;
     }
+    j["summary"]=make_run_summary("beam",run.status,runtime,run.first_solution_sec,
+        static_cast<size_t>(j.at("search_diagnostics").at("max_placed_count").n()),
+        run.solutions.size(),best_solution_index(run)+1,j.at("best_total_height_mm").n(),
+        j.at("best_lid_height_mm").n());
     j["local_states"]=Json(Json::Array{});
     for(auto&s:run.local_states){Json ls=state_to_json(pb,s,true);ls["normalized_key"]=base64_encode(s.key);j["local_states"].push_back(ls);}
     j["checkpoint_path"]=checkpointPath;
@@ -261,14 +329,14 @@ void write_scad_outputs(const Problem&pb,const SearchRunState&run,const string&d
     for(size_t i=0;i<run.solutions.size();++i)emit(run.solutions[i].witness,"solution_"+to_string(i+1)+"_preview",(int)i);
     for(size_t i=0;i<run.local_states.size();++i)emit(run.local_states[i].witness,"local_state_"+to_string(i+1)+"_preview",(int)(i+3));
     if(!run.solutions.empty()){
-        o<<"SHOW_SOLUTION = 1; // change to another 1-based solution id, or set to 0 to hide\n";
+        o<<"SHOW_SOLUTION = "<<best_solution_index(run)+1<<"; // 1-based solution id, or 0 to hide\n";
         o<<"if (SHOW_SOLUTION > 0) {\n";
         for(size_t i=0;i<run.solutions.size();++i)o<<"  if (SHOW_SOLUTION == "<<(i+1)<<") solution_"<<(i+1)<<"_preview();\n";
         o<<"}\n";
     }else if(!run.local_states.empty()){
         o<<"SHOW_LOCAL_STATE = 1;\nif (SHOW_LOCAL_STATE > 0) local_state_1_preview();\n";
     }else{o<<"// No complete or local state available to preview.\n";}
-    write_text_atomic((fs::path(dir)/"preview.scad").string(),o.str());
+    publish_scad(dir,o.str());
 }
 void write_human_summary(const Problem&pb,const SearchConfig&cfg,const Stats&stats,const SearchRunState&run,double runtime,const string&dir,const string&checkpointPath,const Json&resumeInfo){
     ostringstream o;
@@ -302,9 +370,7 @@ void write_human_summary(const Problem&pb,const SearchConfig&cfg,const Stats&sta
     o << "checkpoint: " << checkpointPath << "\n";
     o << "\n" << state_status_statement(run.status,run.search_complete,run.solutions.size()) << "\n\n";
     if(!run.solutions.empty()){
-        size_t best=0;
-        for(size_t i=1;i<run.solutions.size();++i)
-            if(run.solutions[i].total_height+1e-9<run.solutions[best].total_height)best=i;
+        const size_t best=best_solution_index(run);
         o << "best solution: #" << (best+1) << " total height="
           << fixed << setprecision(3) << run.solutions[best].total_height
           << " mm, lid height=" << run.solutions[best].lid_height << " mm\n";

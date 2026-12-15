@@ -336,6 +336,7 @@ void save_checkpoint_file(const string&fn,const Problem&pb,const SearchConfig&cf
     j["input_path"]=pb.source_path;
     j["saved_unix_time"]=(double)chrono::duration<double>(chrono::system_clock::now().time_since_epoch()).count();
     j["search_time_sec"]=run.accumulated_time_sec+run_elapsed_sec;
+    if(run.first_solution_sec>=0)j["first_solution_sec"]=run.first_solution_sec;
     j["search_status"]=run.status;
     j["search_complete"]=run.search_complete;
     j["frontier_exhausted"]=run.frontier_exhausted;

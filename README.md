@@ -86,6 +86,13 @@ make test-cpp
 `make test` runs the Python integration suite. `make test-cpp` builds and runs
 the focused C++ kernel regression tests.
 
+Run `python3 tools/benchmark.py` (Windows `python tools/benchmark.py`) to
+measure Tangram, SETI and Dune sequentially. The defaults are one thread
+and ten seconds per case. Use `--seconds` and `--threads` to change the
+budget. Compare reports on the same machine and with the same settings.
+The [v1.0.0 Windows baseline](docs/benchmark-v1.0.0-windows.json) records
+one run with the defaults.
+
 ## Geometry model
 
 The authoritative 2D boundary is a closed profile of line segments and
@@ -110,7 +117,26 @@ Output files depend on the selected engine and runtime options:
   `--no-checkpoint`), and `preview.scad` / `result.scad` when SCAD output is
   enabled.
 
-`result.scad` is a self-contained OpenSCAD scene and can be opened directly.
+`result.scad` opens directly in OpenSCAD and selects the lowest complete
+layout. The one-based selector can be changed to inspect other layouts.
+On successful runs with SCAD disabled, the solver removes old generated
+`preview.scad` and `result.scad` files from the output directory. Successful
+runs also clear the solver's previous `error.json`.
+
+Both result formats include a `summary` object with `engine`, `status`,
+`solution_count`, `max_placed`, `best_solution_id` (one-based), `height_mm`
+(local box coordinates), `lid_lift_mm` (zero when closed), `elapsed_sec`,
+`first_solution_sec` and `peak_memory_mib`. Heights and the ID are null
+without a solution. Unknown timings and memory values are null. Memory
+is the process peak resident set through summary generation.
+
+With `layout_graph_*` options, `checkpoint.bin` stores a versioned JSON
+seed (`face-layout-graph-seed/v1`). The solver saves the floating layout of
+the best solution or the deepest available layout. `--resume` checks the
+input hash and geometry, revalidates complete layouts under gravity and
+rebuilds the graph from the seed and the empty box. Queue positions and
+visited nodes are rebuilt, so some work may repeat. Timed graph snapshots
+are taken at the next node registration or improvement after the interval.
 
 
 ## Repository layout

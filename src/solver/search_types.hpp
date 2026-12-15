@@ -324,4 +324,5 @@ struct SearchRunState {
     bool coverage_incomplete = false;
     std::size_t retry_rounds = 0;
     double accumulated_time_sec = 0;
+    double first_solution_sec = -1;
 };

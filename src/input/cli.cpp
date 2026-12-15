@@ -14,7 +14,7 @@ static long long parse_ll_arg(const string& s,const string& flag){
     try{
         size_t p=0;
         long long v=stoll(s,&p);
-        if(p!=s.size()) throw;
+        if(p!=s.size()) throw invalid_argument(flag);
         return v;
     }catch(...){
         throw runtime_error("INVALID: bad numeric value for "+flag+": "+s);
@@ -24,7 +24,7 @@ static double parse_double_arg(const string& s,const string& flag){
     try{
         size_t p=0;
         double v=stod(s,&p);
-        if(p!=s.size()||!std::isfinite(v)) throw;
+        if(p!=s.size()||!std::isfinite(v)) throw invalid_argument(flag);
         return v;
     }catch(...){
         throw runtime_error("INVALID: bad numeric value for "+flag+": "+s);

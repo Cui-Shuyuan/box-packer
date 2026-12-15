@@ -28,6 +28,10 @@ def main():
         assert len(result["solutions"][0]) == expected, (len(result["solutions"][0]), expected)
         assert result["height_mm"] == 13.0, result.get("height_mm")
         assert result["lid_lift_mm"] == 7.0, result.get("lid_lift_mm")
+        summary = result["summary"]
+        assert summary["engine"] == "face_tiling" and summary["max_placed"] == expected
+        assert summary["height_mm"] == 13 and summary["lid_lift_mm"] == 7
+        assert 0 <= summary["first_solution_sec"] <= summary["elapsed_sec"]
         print(json.dumps({
             "status": result["status"],
             "parts": expected,

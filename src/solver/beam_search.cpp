@@ -277,9 +277,19 @@ void run_search(Problem&pb,SearchConfig&cfg,SearchBudget&budget,VisitedRegistry&
         if(isfinite(best_lid_height) &&
            !(sol.lid_height+1e-9<best_lid_height)) return;
         best_lid_height=sol.lid_height;
+        if(run.solutions.empty())run.first_solution_sec=run.accumulated_time_sec+budget.elapsed();
         sol.key=s.key;solutionSeen.insert(s.key);run.solutions.push_back(move(sol));
         stats.solutionCandidates.fetch_add(1,memory_order_relaxed);
     };
+    // A closed-lid checkpoint intentionally has no remaining frontier.
+    // Keep its stopping reason when exporting or resuming it.
+    if(best_lid_height<=1e-9){
+        run.status="zero_lid_solution_reached";
+        run.frontier.clear();
+        run.search_complete=false;
+        save_state(false);
+        return;
+    }
     prune_obsolete(front);prune_obsolete(carry);
     if(front.empty()){
         if(carry.empty()){

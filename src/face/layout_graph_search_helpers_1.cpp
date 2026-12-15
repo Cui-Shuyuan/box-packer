@@ -705,6 +705,7 @@ void LayoutGraphSearchState::remember_best(const shared_ptr<Node>& node) {
         if(layout.size()>result.max_placed_layout.size())
             result.max_placed_layout=layout;
         result.max_placed=max(result.max_placed,layout.size());
+        if (report_progress) report_progress(result);
         const double now=elapsed_seconds();
         if (result.first_advance_sec<0 && layout.size()>initial_placed)
             result.first_advance_sec=now;
