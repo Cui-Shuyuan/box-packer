@@ -14,12 +14,8 @@
 inline void log_malloc_stats(const std::string& tag) {
 #if defined(__linux__)
     const struct mallinfo2 info = mallinfo2();
-    std::cerr << "MALLOC_STATS tag=" << tag
-              << " arena=" << info.arena
-              << " ordblks=" << info.ordblks
-              << " hblkhd=" << info.hblkhd
-              << " uordblks=" << info.uordblks
-              << " fordblks=" << info.fordblks
+    std::cerr << "MALLOC_STATS tag=" << tag << " arena=" << info.arena << " ordblks=" << info.ordblks
+              << " hblkhd=" << info.hblkhd << " uordblks=" << info.uordblks << " fordblks=" << info.fordblks
               << " keepcost=" << info.keepcost << std::endl;
 #else
     (void)tag;

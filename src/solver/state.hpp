@@ -17,11 +17,16 @@ struct Placement {
                x_um == other.x_um && y_um == other.y_um && z_um == other.z_um;
     }
     bool operator<(const Placement& other) const {
-        if (type != other.type) return type < other.type;
-        if (version != other.version) return version < other.version;
-        if (orient != other.orient) return orient < other.orient;
-        if (x_um != other.x_um) return x_um < other.x_um;
-        if (y_um != other.y_um) return y_um < other.y_um;
+        if (type != other.type)
+            return type < other.type;
+        if (version != other.version)
+            return version < other.version;
+        if (orient != other.orient)
+            return orient < other.orient;
+        if (x_um != other.x_um)
+            return x_um < other.x_um;
+        if (y_um != other.y_um)
+            return y_um < other.y_um;
         return z_um < other.z_um;
     }
 };
@@ -65,22 +70,18 @@ Poly world_footprint(const OrientedShape& shape, const Placement& placement);
 double oriented_volume(const OrientedShape& shape);
 std::vector<Vec2> sample_inside_footprint(const Poly& poly, int maxn = 8);
 std::vector<BoxWall> box_walls(const Problem& problem);
-std::vector<Vec3> points_on_vertical_overlap(
-    const Vec2& nA, const Vec2& segA0, const Vec2& segA1,
-    const Vec2& segB0, const Vec2& segB1,
-    double zA0, double zA1, double zB0, double zB1,
-    const Vec2& posA, const Vec2& posB, double tol);
+std::vector<Vec3> points_on_vertical_overlap(const Vec2& nA, const Vec2& segA0, const Vec2& segA1,
+                                             const Vec2& segB0, const Vec2& segB1, double zA0, double zA1,
+                                             double zB0, double zB1, const Vec2& posA, const Vec2& posB,
+                                             double tol);
 ContactReport evaluate_contacts(const Problem& problem, const Placement& placement,
-                                const std::vector<Placement>& prior,
-                                const SearchConfig& config);
-bool placements_collide(const Problem& problem, const Placement& a,
-                        const Placement& b, double eps);
+                                const std::vector<Placement>& prior, const SearchConfig& config);
+bool placements_collide(const Problem& problem, const Placement& a, const Placement& b, double eps);
 bool placement_in_bounds(const Problem& problem, const Placement& placement, double tol);
 bool height_allowed(const Problem& problem, double top_z);
 std::string pack_i32(int32_t value);
 void rebuild_state_key(const Problem& problem, State& state);
 State state_from_witness(const Problem& problem, const std::vector<Placement>& witness);
 State make_start_state(const Problem& problem);
-State make_child_state(const Problem& problem, const State& parent,
-                       const Placement& placement);
+State make_child_state(const Problem& problem, const State& parent, const Placement& placement);
 bool state_complete(const State& state);

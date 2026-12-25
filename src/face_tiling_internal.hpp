@@ -59,7 +59,9 @@ using namespace std;
 // Prismatic packing from a bottom contact and two lateral face contacts.
 // The bottom fixes Z; lateral supporting lines determine XY and yaw.
 namespace face_tiling {
-namespace contact_events { class Catalog; }
+namespace contact_events {
+class Catalog;
+}
 
 inline constexpr double geometric_epsilon = 1e-7;
 inline constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/v17";
@@ -85,6 +87,6 @@ inline constexpr const char* legacy_checkpoint_schema = "face-tiling-checkpoint/
 #include "face/internal/face_model.hpp"
 
 // Minimal placement serializer shared by result diagnostics and graph audits.
-Json probe_tile_json(const Model& model,const Tile& tile);
+Json probe_tile_json(const Model& model, const Tile& tile);
 
 } // namespace face_tiling

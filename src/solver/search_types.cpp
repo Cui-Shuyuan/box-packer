@@ -12,15 +12,15 @@
 
 using namespace std;
 
-chrono::steady_clock::time_point search_deadline_after(
-    chrono::steady_clock::time_point start, double seconds) {
+chrono::steady_clock::time_point search_deadline_after(chrono::steady_clock::time_point start,
+                                                       double seconds) {
     using Clock = chrono::steady_clock;
     if (!isfinite(seconds) || seconds < 0)
         throw runtime_error("INVALID: time budget must be finite and nonnegative (0 is unlimited)");
-    if (seconds == 0) return Clock::time_point::max();
-    const auto max_seconds =
-        chrono::duration<double>(Clock::time_point::max().time_since_epoch()).count() -
-        chrono::duration<double>(start.time_since_epoch()).count();
+    if (seconds == 0)
+        return Clock::time_point::max();
+    const auto max_seconds = chrono::duration<double>(Clock::time_point::max().time_since_epoch()).count() -
+                             chrono::duration<double>(start.time_since_epoch()).count();
     if (seconds >= max_seconds)
         throw runtime_error("INVALID: time budget exceeds the clock range");
     return start + chrono::duration_cast<Clock::duration>(chrono::duration<double>(seconds));
@@ -56,8 +56,7 @@ void CollisionAabbGrid::build(const Problem& pb, const State& state) {
     }
 }
 
-void CollisionAabbGrid::query(double x0, double y0, double x1, double y1,
-                              std::vector<int>& out) {
+void CollisionAabbGrid::query(double x0, double y0, double x1, double y1, std::vector<int>& out) {
     out.clear();
     ++queryStamp;
     int ix0 = max(0, min(nx - 1, (int)floor(x0 / cell)));

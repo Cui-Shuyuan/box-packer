@@ -15,21 +15,14 @@
 using GraphProgress = function<void(const LayoutGraphSearchResult&)>;
 
 namespace layout_graph_detail {
-inline thread_local std::vector<Task>* worker_local_task_buffer=nullptr;
-inline thread_local const Node* worker_local_node=nullptr;
+inline thread_local std::vector<Task>* worker_local_task_buffer = nullptr;
+inline thread_local const Node* worker_local_node = nullptr;
 
 class LayoutGraphSearchState {
 public:
-    LayoutGraphSearchState(
-        const Model& model,
-        GlobalVisited& visited,
-        Clock::time_point deadline,
-        int threads,
-        size_t initial_placed,
-        const Layout& initial_best,
-        Clock::time_point started,
-        const Layout* seed_layout,
-        const string& output_dir);
+    LayoutGraphSearchState(const Model& model, GlobalVisited& visited, Clock::time_point deadline,
+                           int threads, size_t initial_placed, const Layout& initial_best,
+                           Clock::time_point started, const Layout* seed_layout, const string& output_dir);
     LayoutGraphSearchResult run(GraphProgress on_progress);
 
 private:
@@ -147,7 +140,7 @@ private:
     bool strict_layer_barrier;
     atomic<size_t> beam_k;
     mutex beam_mu;
-    atomic<uint64_t> beam_passes{0},beam_deferred_nodes{0},beam_promoted_nodes{0};
+    atomic<uint64_t> beam_passes{0}, beam_deferred_nodes{0}, beam_promoted_nodes{0};
     atomic<bool> beam_frontier_exhausted{false};
     atomic<bool> beam_width_cap_hit{false};
     atomic<bool> strict_beam_add_phase;
@@ -159,12 +152,12 @@ private:
     atomic<bool> post_beam_repair_ran{false};
     atomic<uint64_t> post_beam_repair_seeded_tasks{0};
     atomic<uint64_t> post_beam_repair_expanded_tasks{0};
-    map<size_t,vector<shared_ptr<Node>>> strict_known;
-    map<size_t,unordered_set<const Node*>> strict_known_keys;
+    map<size_t, vector<shared_ptr<Node>>> strict_known;
+    map<size_t, unordered_set<const Node*>> strict_known_keys;
     unordered_set<const Node*> strict_active;
     unordered_set<const Node*> strict_expanded;
-    mutex index_mu,state_mu,audit_mu,event_mu;
-    set<pair<size_t,size_t>> counted_move_edges;
+    mutex index_mu, state_mu, audit_mu, event_mu;
+    set<pair<size_t, size_t>> counted_move_edges;
     mutex result_mu;
     unique_ptr<TaskQueue> queue;
     unique_ptr<NodeFrontier> node_frontier;
@@ -180,39 +173,39 @@ private:
     atomic<size_t> registered_nodes{0};
     const Json& policy;
     struct RecoveryRule {
-            size_t type=numeric_limits<size_t>::max();
-            size_t min_parts=0;
-            bool aabb_fallback=true;
-        };
+        size_t type = numeric_limits<size_t>::max();
+        size_t min_parts = 0;
+        bool aabb_fallback = true;
+    };
     vector<RecoveryRule> recovery_rules;
     unordered_set<size_t> targeted_pair_types;
     struct EndgameFillRule {
-            size_t trigger_type=numeric_limits<size_t>::max();
-            size_t within_parts=0;
-            vector<size_t> fill_types;
-        };
+        size_t trigger_type = numeric_limits<size_t>::max();
+        size_t within_parts = 0;
+        vector<size_t> fill_types;
+    };
     EndgameFillRule endgame_fill;
     vector<double> part_hardness_mm3;
-    using Index=SingleStepLayoutIndex<Node,IdentityKey,size_t,Key>;
+    using Index = SingleStepLayoutIndex<Node, IdentityKey, size_t, Key>;
     std::optional<Index> index;
-    atomic<uint64_t> expanded{0},generated{0},duplicate_edges{0},add_edges{0},remove_edges{0};
-    atomic<uint64_t> validated_rearrangements{0},accepted_rearrangements{0};
-    atomic<uint64_t> unfinished_generations{0},unfinished_rearrangements{0};
-    atomic<uint64_t> truncated_tasks{0},blocker_scans{0};
-    atomic<uint64_t> worker_local_batches{0},worker_local_tasks_processed{0};
-    atomic<uint64_t> worker_local_tasks_flushed{0},worker_local_tasks_flush_failed{0};
+    atomic<uint64_t> expanded{0}, generated{0}, duplicate_edges{0}, add_edges{0}, remove_edges{0};
+    atomic<uint64_t> validated_rearrangements{0}, accepted_rearrangements{0};
+    atomic<uint64_t> unfinished_generations{0}, unfinished_rearrangements{0};
+    atomic<uint64_t> truncated_tasks{0}, blocker_scans{0};
+    atomic<uint64_t> worker_local_batches{0}, worker_local_tasks_processed{0};
+    atomic<uint64_t> worker_local_tasks_flushed{0}, worker_local_tasks_flush_failed{0};
     atomic<uint64_t> worker_local_budget_exhausted{0};
-    atomic<uint64_t> retry_node_batches{0},retry_node_ops_rescheduled{0};
-    atomic<uint64_t> drop_callback_calls{0},drop_retry_skipped_obsolete{0};
+    atomic<uint64_t> retry_node_batches{0}, retry_node_ops_rescheduled{0};
+    atomic<uint64_t> drop_callback_calls{0}, drop_retry_skipped_obsolete{0};
     atomic<uint64_t> retry_node_enqueue_attempts{0};
-    atomic<uint64_t> node_frontier_claims{0},node_frontier_ops_processed{0};
+    atomic<uint64_t> node_frontier_claims{0}, node_frontier_ops_processed{0};
     atomic<uint64_t> node_frontier_requeues{0};
-    atomic<uint64_t> addnext_task_executions{0},blocker_task_executions{0};
-    atomic<uint64_t> move_task_executions{0},neighbor_task_executions{0};
-    atomic<uint64_t> move_tasks_scheduled{0},executed_moves{0};
-    atomic<uint64_t> neighbor_scan_count{0},neighbor_page_count{0},neighbor_target_tasks{0};
-    atomic<uint64_t> neighbor_continuation_started{0},neighbor_continuation_children{0};
-    atomic<uint64_t> neighbor_match_count{0},neighbor_new_link_count{0};
+    atomic<uint64_t> addnext_task_executions{0}, blocker_task_executions{0};
+    atomic<uint64_t> move_task_executions{0}, neighbor_task_executions{0};
+    atomic<uint64_t> move_tasks_scheduled{0}, executed_moves{0};
+    atomic<uint64_t> neighbor_scan_count{0}, neighbor_page_count{0}, neighbor_target_tasks{0};
+    atomic<uint64_t> neighbor_continuation_started{0}, neighbor_continuation_children{0};
+    atomic<uint64_t> neighbor_match_count{0}, neighbor_new_link_count{0};
     atomic<uint64_t> contact_graph_exact_root_nodes{0};
     atomic<uint64_t> contact_graph_exact_add_nodes{0};
     atomic<uint64_t> contact_graph_exact_structural_nodes{0};
@@ -223,10 +216,10 @@ private:
     atomic<uint64_t> contact_graph_fallback_edge_lookup_failed{0};
     atomic<uint64_t> contact_graph_fallback_root_has_pending{0};
     atomic<uint64_t> contact_graph_fallback_root_layout_needs_provenance{0};
-    atomic<uint64_t> wall_event_count{0},escape_trial_count{0};
-    atomic<uint64_t> escape_removed_parts_count{0},escape_add_task_count{0};
+    atomic<uint64_t> wall_event_count{0}, escape_trial_count{0};
+    atomic<uint64_t> escape_removed_parts_count{0}, escape_add_task_count{0};
     atomic<uint64_t> escape_improvement_count{0};
-    atomic<uint64_t> wall_consecutive_escapes{0},wall_max_escape_level{0};
+    atomic<uint64_t> wall_consecutive_escapes{0}, wall_max_escape_level{0};
     atomic<uint64_t> wall_full_restart_count{0};
     atomic<uint64_t> repair_lateral_rejection_count{0};
     atomic<uint64_t> height_pruned_child_count{0};
@@ -266,7 +259,7 @@ private:
     mutex wall_escape_mu;
     chrono::steady_clock::time_point wall_last_escape_time;
     atomic<size_t> created_node_count{0};
-    atomic<uint64_t> cold_state_sweeps{0},cold_state_nodes{0};
+    atomic<uint64_t> cold_state_sweeps{0}, cold_state_nodes{0};
     atomic<uint64_t> cold_state_estimated_bytes_released{0};
     atomic<uint64_t> cold_state_thawed_nodes{0};
     atomic<uint64_t> cold_state_validation_checks{0};
@@ -276,17 +269,17 @@ private:
     atomic<uint64_t> cold_state_reconstruction_skips{0};
     ClearancePruneStats clearance_prune_stats;
     atomic<bool> resource_limit_hit{false};
-    atomic<uint64_t> axis_box_precheck_calls{0},axis_box_precheck_rejections{0};
+    atomic<uint64_t> axis_box_precheck_calls{0}, axis_box_precheck_rejections{0};
     atomic<uint64_t> axis_box_precheck_accepts{0};
-    atomic<uint64_t> axis_box_fallback_calls{0},axis_box_fallback_poses{0};
-    atomic<uint64_t> axis_box_blocker_checks{0},axis_box_single_opening_blockers{0};
+    atomic<uint64_t> axis_box_fallback_calls{0}, axis_box_fallback_poses{0};
+    atomic<uint64_t> axis_box_blocker_checks{0}, axis_box_single_opening_blockers{0};
     atomic<uint64_t> axis_box_opening_layouts{0};
-    atomic<uint64_t> axis_box_pair_release_scans{0},axis_box_pair_release_nodes{0};
-    atomic<uint64_t> axis_box_targeted_pair_attempts{0},axis_box_targeted_pair_success{0};
+    atomic<uint64_t> axis_box_pair_release_scans{0}, axis_box_pair_release_nodes{0};
+    atomic<uint64_t> axis_box_targeted_pair_attempts{0}, axis_box_targeted_pair_success{0};
     mutex axis_box_opening_mu;
     unordered_set<uint64_t> axis_box_opening_layout_hashes;
     size_t max_graph_nodes;
-    atomic<uint64_t> candidate_generation_ns{0},equations{0};
+    atomic<uint64_t> candidate_generation_ns{0}, equations{0};
     atomic<uint64_t> compact_candidate_batches_compacted{0};
     atomic<uint64_t> compact_candidate_items_compacted{0};
     atomic<uint64_t> compact_candidate_items_materialized{0};
@@ -294,14 +287,14 @@ private:
     ofstream memory_accounting_log;
     double next_memory_accounting_sec;
     vector<LayoutGraphAudit> audits;
-    static constexpr size_t audit_capacity=96;
+    static constexpr size_t audit_capacity = 96;
     struct BeamLayerState {
-            unordered_set<const Node*> admitted;
-            unordered_set<const Node*> deferred_keys;
-            vector<shared_ptr<Node>> deferred;
-            size_t admitted_this_pass=0;
-        };
-    map<size_t,BeamLayerState> beam_layers;
+        unordered_set<const Node*> admitted;
+        unordered_set<const Node*> deferred_keys;
+        vector<shared_ptr<Node>> deferred;
+        size_t admitted_this_pass = 0;
+    };
+    map<size_t, BeamLayerState> beam_layers;
     std::function<void(const shared_ptr<Node>&)> request_height_repair;
     uint64_t incumbent_files_written;
     std::function<void()> cold_sweep_callback;
@@ -331,8 +324,8 @@ private:
     size_t diag_legacy_tile_edge_refs;
     size_t diag_contact_graph_exact_nodes;
     size_t diag_contact_graph_fallback_nodes;
-    map<string,size_t> diag_contact_graph_exact_by_operation;
-    map<string,size_t> diag_contact_graph_fallback_by_operation;
+    map<string, size_t> diag_contact_graph_exact_by_operation;
+    map<string, size_t> diag_contact_graph_fallback_by_operation;
     size_t diag_contact_graph_edge_refs;
     size_t diag_contact_graph_added_refs;
     size_t diag_contact_graph_removed_refs;
@@ -375,23 +368,21 @@ private:
     size_t frontier_active_count();
     size_t frontier_dropped();
     bool frontier_wait_active_zero_until(Clock::time_point deadline);
-    bool submit_task(Task task,bool critical);
-    size_t type_by_id(const string& id,const string& where);
+    bool submit_task(Task task, bool critical);
+    size_t type_by_id(const string& id, const string& where);
     string graph_type_id(size_t type);
     string graph_type_json(size_t type);
-    vector<string> string_array(const Json& value,const string& where);
+    vector<string> string_array(const Json& value, const string& where);
     const RecoveryRule* recovery_rule_for(size_t target);
-    bool box_recovery_enabled(size_t target,size_t depth);
+    bool box_recovery_enabled(size_t target, size_t depth);
     bool aabb_fallback_enabled(size_t target);
     IdentityKey full_key_of(const Node& node);
     Key layout_key_of_node(const Node& node);
     size_t part_count_of(const Node& node);
-    size_t part_id_of(const Node& node,size_t index);
-    Key drop_key_of(const Node& node,size_t index);
-    SingleStepLayoutIndex<
-                Node,IdentityKey,size_t,Key>::NodeId node_id_of(const Node& node);
-    bool node_matches_full_key(const Node& node,
-                                       const IdentityKey& key);
+    size_t part_id_of(const Node& node, size_t index);
+    Key drop_key_of(const Node& node, size_t index);
+    SingleStepLayoutIndex<Node, IdentityKey, size_t, Key>::NodeId node_id_of(const Node& node);
+    bool node_matches_full_key(const Node& node, const IdentityKey& key);
     double elapsed_seconds();
     Json collect_memory_accounting();
     void maybe_compact_pending_suffix(Producer& producer);
@@ -399,44 +390,36 @@ private:
     bool node_over_height_limit(const shared_ptr<Node>& node);
     bool node_above_hard_height_limit(const shared_ptr<Node>& node);
     void tighten_height_limit(double new_top_mm);
-    tuple<double,double,double,uint64_t,uint64_t> beam_node_score(const shared_ptr<Node>& node);
+    tuple<double, double, double, uint64_t, uint64_t> beam_node_score(const shared_ptr<Node>& node);
     bool beam_try_admit(const shared_ptr<Node>& node);
-    shared_ptr<Producer> get_producer(const shared_ptr<Node>& node,const ProducerKey& key);
-    void erase_producer(const shared_ptr<Node>& node,const ProducerKey& key);
+    shared_ptr<Producer> get_producer(const shared_ptr<Node>& node, const ProducerKey& key);
+    void erase_producer(const shared_ptr<Node>& node, const ProducerKey& key);
     void trim_producer_caches(Producer& producer);
     void remember_best(const shared_ptr<Node>& node);
     size_t add_type_rank(size_t type);
-    bool has_strictly_harder_live_target(const shared_ptr<Node>& node,
-                                                  size_t target);
-    void schedule_add_type(const shared_ptr<Node>& node,size_t target,
-                                   bool force_boost);
+    bool has_strictly_harder_live_target(const shared_ptr<Node>& node, size_t target);
+    void schedule_add_type(const shared_ptr<Node>& node, size_t target, bool force_boost);
     void schedule_add(const shared_ptr<Node>& node);
-    void schedule_blocker_scan(const shared_ptr<Node>& node,size_t target);
-    bool schedule_move(const shared_ptr<Node>& node,size_t move_index,
-                                size_t continuation_target,bool force_boost,
-                                bool repair_move=false);
-    void schedule_neighbor_scan(const shared_ptr<Node>& node,
-                                        const Key& remaining,size_t part_type,
-                                        size_t target_type,bool force_boost);
-    bool record_solution(const Layout& floating,Layout settled);
-    pair<shared_ptr<Node>,bool> register_node(Layout layout,const string& operation,
-                               const shared_ptr<Node>& parent,size_t target_type,
-                               size_t removed_type,size_t continuation_target,
-                               bool already_validated,
-                               const shared_ptr<Node>& contact_graph_source);
+    void schedule_blocker_scan(const shared_ptr<Node>& node, size_t target);
+    bool schedule_move(const shared_ptr<Node>& node, size_t move_index, size_t continuation_target,
+                       bool force_boost, bool repair_move = false);
+    void schedule_neighbor_scan(const shared_ptr<Node>& node, const Key& remaining, size_t part_type,
+                                size_t target_type, bool force_boost);
+    bool record_solution(const Layout& floating, Layout settled);
+    pair<shared_ptr<Node>, bool> register_node(Layout layout, const string& operation,
+                                               const shared_ptr<Node>& parent, size_t target_type,
+                                               size_t removed_type, size_t continuation_target,
+                                               bool already_validated,
+                                               const shared_ptr<Node>& contact_graph_source);
     void maybe_wall_escape();
-    bool try_targeted_pair_recovery(const shared_ptr<Node>& node,size_t target);
+    bool try_targeted_pair_recovery(const shared_ptr<Node>& node, size_t target);
     PlacementCursor make_cursor(size_t type);
-    bool rebuild_clearance_context(const Layout& layout,
-                                           const shared_ptr<const ContactGraphOverlay>& graph,
-                                           ClearancePruneContext& context);
-    void mark_add_target_dead(const shared_ptr<Node>& node,
-                                        size_t target,
-                                        AddDeadReason reason);
+    bool rebuild_clearance_context(const Layout& layout, const shared_ptr<const ContactGraphOverlay>& graph,
+                                   ClearancePruneContext& context);
+    void mark_add_target_dead(const shared_ptr<Node>& node, size_t target, AddDeadReason reason);
     bool close_add_frontier(const shared_ptr<Node>& node);
     bool node_has_live_add_target(const shared_ptr<Node>& node);
-    size_t schedule_dead_target_blockers(const shared_ptr<Node>& node,
-                                                size_t preferred_target);
+    size_t schedule_dead_target_blockers(const shared_ptr<Node>& node, size_t preferred_target);
     void maybe_mark_search_exhausted(const shared_ptr<Node>& node);
     void process_add(Task task);
     void process_move(Task task);
@@ -444,8 +427,7 @@ private:
     void process_blocker_scan(Task task);
     bool promote_next_beam_pass(bool pass_improved);
     size_t resume_node_retries(const shared_ptr<Node>& node);
-    Task make_task_from_op(const shared_ptr<Node>& node,
-                                  const RetryOp& op);
+    Task make_task_from_op(const shared_ptr<Node>& node, const RetryOp& op);
     bool execute_task(Task task);
     void node_frontier_worker(size_t);
     void worker(size_t);
@@ -462,8 +444,8 @@ private:
 
 } // namespace layout_graph_detail
 
-LayoutGraphSearchResult layout_graph_search(
-        const Model& model,GlobalVisited& visited,chrono::steady_clock::time_point deadline,
-        int threads,size_t initial_placed,const Layout& initial_best,
-        chrono::steady_clock::time_point started,const Layout* seed_layout=nullptr,
-        const string& output_dir=string(),GraphProgress on_progress={});
+LayoutGraphSearchResult
+layout_graph_search(const Model& model, GlobalVisited& visited, chrono::steady_clock::time_point deadline,
+                    int threads, size_t initial_placed, const Layout& initial_best,
+                    chrono::steady_clock::time_point started, const Layout* seed_layout = nullptr,
+                    const string& output_dir = string(), GraphProgress on_progress = {});

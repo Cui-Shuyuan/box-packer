@@ -7,6 +7,5 @@
 #include <string>
 
 namespace face_tiling {
-int run(const Problem& problem, const CliOptions& options,
-        const std::string& checkpoint_path);
+int run(const Problem& problem, const CliOptions& options, const std::string& checkpoint_path);
 }

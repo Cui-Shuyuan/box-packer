@@ -19,5 +19,4 @@
 #include <utility>
 #include <vector>
 
-int run_standard_search(Problem& problem, const CliOptions& options,
-                        const std::string& checkpoint_path);
+int run_standard_search(Problem& problem, const CliOptions& options, const std::string& checkpoint_path);

@@ -76,6 +76,19 @@ diagnostic runs. The layered engine also supports `--debug-profile` and
 5. Add a regression test. Prefer a small C++ test for algorithms and an
    end-to-end Python test for CLI/output behavior.
 
+## Formatting
+
+Use clang-format 23.1.1 with the repository's `.clang-format` file. Run
+the following command from the repository root in Bash or PowerShell.
+
+```sh
+clang-format --style=file --dry-run -Werror $(git ls-files -- '*.cpp' '*.hpp' '*.hlsli')
+```
+
+Replace `--dry-run -Werror` with `-i` to apply the formatting.
+Keep include order intact because some engine headers depend on earlier
+declarations.
+
 ## Style and compatibility
 
 - Keep input/result/checkpoint formats stable unless a migration is implemented.

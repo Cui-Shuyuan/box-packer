@@ -34,17 +34,12 @@ struct ContourFeatureSet {
     std::vector<std::vector<ContourFeature>> holes;
 };
 
-bool profile_from_contour_features(const ContourFeatureSet& features,
-                                   curve_geom::Profile& profile,
+bool profile_from_contour_features(const ContourFeatureSet& features, curve_geom::Profile& profile,
                                    std::string& why);
 Json curve_profile_to_json(const curve_geom::Profile& profile);
-bool curve_profile_from_json(const Json& value,
-                             curve_geom::Profile& profile,
-                             std::string& why);
+bool curve_profile_from_json(const Json& value, curve_geom::Profile& profile, std::string& why);
 ContourFeatureSet contour_features_from_curve(const curve_geom::Profile& profile);
-ContourFeatureSet parse_contour_feature_set(const Json& value,
-                                            const std::string& where);
+ContourFeatureSet parse_contour_feature_set(const Json& value, const std::string& where);
 std::size_t contour_feature_primitive_count(const ContourFeatureSet& set);
-ContourFeatureSet translated_contour_features(ContourFeatureSet set,
-                                              double dx, double dy);
+ContourFeatureSet translated_contour_features(ContourFeatureSet set, double dx, double dy);
 ContourFeatureSet mirrored_contour_features(const ContourFeatureSet& set);

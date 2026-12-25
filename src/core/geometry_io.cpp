@@ -9,8 +9,7 @@ Vec3 read_size3(const Json& j, const string& where) {
     if (!j.is_arr() || j.a().size() != 3)
         throw runtime_error("INVALID: " + where + " must be [x,y,z]");
     Vec3 v(j.a()[0].n(), j.a()[1].n(), j.a()[2].n());
-    if (v.x <= 0 || v.y <= 0 || v.z <= 0 ||
-        !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+    if (v.x <= 0 || v.y <= 0 || v.z <= 0 || !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
         throw runtime_error("INVALID: " + where + " dimensions must be finite and >0");
     return v;
 }

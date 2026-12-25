@@ -10,8 +10,8 @@
 inline constexpr double GEOM_EPS = 1e-9;
 
 struct SideFace {
-    Vec2 normal;      // outward normal in footprint XY
-    Vec2 a, b;        // finite segment of the face in footprint coordinates
+    Vec2 normal;       // outward normal in footprint XY
+    Vec2 a, b;         // finite segment of the face in footprint coordinates
     double offset = 0; // normal dot x = offset
     double fit_error = 0;
 };
@@ -32,7 +32,7 @@ struct ArcContact {
     double radius = 0;
     double start_angle = 0; // radians, same convention as atan2(y,x)
     double end_angle = 0;
-    double sweep = 0;       // signed radians
+    double sweep = 0; // signed radians
     bool ccw = true;
     int side = 1;
     double max_error = 0;
@@ -51,12 +51,10 @@ double wrap_angle_0_2pi(double angle);
 bool angle_on_arc(double angle, const ArcContact& arc, double angular_slack = 1e-7);
 std::pair<Vec2, Vec2> contact_primitive_bounds(const ContactPrimitive& primitive);
 ArcContact arc_normal_span(ArcContact arc);
-bool arc_normal_spans_can_oppose(const ArcContact& first, const ArcContact& second,
-                                 double angular_slack);
+bool arc_normal_spans_can_oppose(const ArcContact& first, const ArcContact& second, double angular_slack);
 Vec2 rotate_vec2(Vec2 point, double c, double s);
 Vec2 unrotate_vec2(Vec2 point, double c, double s);
-ContactPrimitive transform_contact(const ContactPrimitive& primitive,
-                                   double c, double s, Vec2 origin);
+ContactPrimitive transform_contact(const ContactPrimitive& primitive, double c, double s, Vec2 origin);
 
 // A single algebraic contact constraint on the unknown translation t.
 //
@@ -94,6 +92,5 @@ struct ContactLocus {
     }
 };
 
-std::vector<Vec2> solve_contact_loci(const ContactLocus& first,
-                                     const ContactLocus& second);
+std::vector<Vec2> solve_contact_loci(const ContactLocus& first, const ContactLocus& second);
 std::vector<SideFace> build_side_faces(const Poly& poly);

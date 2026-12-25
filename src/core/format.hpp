@@ -9,7 +9,8 @@
 #include <string>
 
 inline std::string fmt_num(double value) {
-    if (std::fabs(value) < 5e-13) value = 0;
+    if (std::fabs(value) < 5e-13)
+        value = 0;
     std::ostringstream out;
     out << std::setprecision(12) << value;
     return out.str();

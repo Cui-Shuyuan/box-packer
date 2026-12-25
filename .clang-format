@@ -1,0 +1,16 @@
+BasedOnStyle: LLVM
+Standard: c++20
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+IndentCaseLabels: true
+ColumnLimit: 110
+PointerAlignment: Left
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: Inline
+BreakStringLiterals: false
+ReflowComments: false
+FixNamespaceComments: false
+# Some engine headers depend on types declared by earlier includes.
+SortIncludes: Never
+SortUsingDeclarations: Never
