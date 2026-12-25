@@ -39,59 +39,6 @@ struct KeyEqual {
 };
 using KeyPool = unordered_set<SharedTileKey, KeyHash, KeyEqual>;
 
-static pair<uint64_t, uint64_t> fingerprint(const State& state) {
-    auto add = [](uint64_t& hash, uint64_t value) {
-        hash = (hash ^ value) * 1099511628211ULL;
-    };
-    unordered_map<const Poly*, uint64_t> geometry;
-    uint64_t frontier = 1469598103934665603ULL;
-    auto layout = [&](const Layout& row) {
-        add(frontier, row.size());
-        for (const Tile& tile : row) {
-            auto [entry, fresh] = geometry.try_emplace(tile.geometry.get(), 1469598103934665603ULL);
-            if (fresh) {
-                auto ring = [&](const vector<Vec2>& points) {
-                    add(entry->second, points.size());
-                    for (Vec2 p : points) {
-                        add(entry->second, bit_cast<uint64_t>(p.x));
-                        add(entry->second, bit_cast<uint64_t>(p.y));
-                    }
-                };
-                ring(tile.poly().outer);
-                add(entry->second, tile.poly().holes.size());
-                for (const auto& hole : tile.poly().holes)
-                    ring(hole);
-            }
-            add(frontier, entry->second);
-            add(frontier, tile.type);
-            add(frontier, bit_cast<uint64_t>(tile.z));
-            add(frontier, bit_cast<uint64_t>(tile.height));
-            add(frontier, tile.preferred_side_contacts);
-            add(frontier, bit_cast<uint64_t>(tile.side_overlap_score));
-            add(frontier, bit_cast<uint64_t>(tile.third_gap.value_or(-1)));
-        }
-    };
-    add(frontier, state.pending.size());
-    for (const auto& row : state.pending)
-        layout(row);
-    for (const auto& cursor : state.cursors) {
-        add(frontier, cursor.started);
-        add(frontier, cursor.positioned);
-        add(frontier, cursor.at_type_start);
-        if (cursor.single_type)
-            add(frontier, 1);
-        for (size_t index : cursor.after)
-            add(frontier, index);
-    }
-    add(frontier, state.next.size());
-    for (const auto& [key, row] : state.next)
-        layout(row);
-    layout(state.deepest);
-    uint64_t visited = 0;
-    state.discovered.visit([&](const Key& key) { visited += key.hash; });
-    return {frontier, visited};
-}
-
 template <class T> static void put(ostream& out, const T& value) {
     static_assert(endian::native == endian::little && is_trivially_copyable_v<T>);
     out.write(reinterpret_cast<const char*>(&value), sizeof(T));

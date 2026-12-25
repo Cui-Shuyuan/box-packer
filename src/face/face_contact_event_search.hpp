@@ -183,7 +183,9 @@ vector<Tile> placements_from_contact_events(const Layout& prior, uint64_t& equat
     ProfileScope candidate_generation_scope(profile, ProfilePhase::candidate_generation);
     if (cursor.started)
         floating_catalog_resumes.fetch_add(1, memory_order_relaxed);
-    const auto resume = cursor.positioned ? optional(cursor.after) : nullopt;
+    // Snapshot the restart position before advancing the live cursor.
+    const bool has_resume = cursor.positioned;
+    const auto resume_after = cursor.after;
     const size_t slot = cursor.after[0];
     const size_t type = lazy_type_order[slot];
     const bool axis_aligned_box = is_box_type(type);
@@ -398,7 +400,7 @@ vector<Tile> placements_from_contact_events(const Layout& prior, uint64_t& equat
     // Coarse exclusive attribution for the contact-event backend. Nested
     // equation/pose scopes below carve out their own time from this phase.
     ProfileScope contact_work_scope(profile, ProfilePhase::contact_pairs);
-    for (size_t fi = resume ? (*resume)[1] : 0; fi < shapes[type].size(); ++fi) {
+    for (size_t fi = has_resume ? resume_after[1] : 0; fi < shapes[type].size(); ++fi) {
         const auto& form = shapes[type][fi];
         if (groups && form.covers_equivalent_flip)
             continue;
@@ -506,10 +508,11 @@ vector<Tile> placements_from_contact_events(const Layout& prior, uint64_t& equat
             }
             levels = move(ordered);
         }
-        for (size_t zi = resume && (*resume)[1] == fi ? (*resume)[2] : 0; zi < levels.size(); ++zi) {
+        for (size_t zi = has_resume && resume_after[1] == fi ? resume_after[2] : 0; zi < levels.size();
+             ++zi) {
             const double z = levels[zi];
-            auto start = resume && (*resume)[1] == fi && (*resume)[2] == zi
-                             ? array{(*resume)[3], (*resume)[4], (*resume)[5]}
+            auto start = has_resume && resume_after[1] == fi && resume_after[2] == zi
+                             ? array{resume_after[3], resume_after[4], resume_after[5]}
                              : array<size_t, 3>{};
             cursor.positioned = true;
             cursor.after = {slot, fi, zi, start[0], start[1], start[2]};

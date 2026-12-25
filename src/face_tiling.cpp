@@ -13,6 +13,13 @@ namespace face_tiling {
 
 namespace {
 
+static PhaseTotals collect_profiles(const DfsResult& result) {
+    PhaseTotals totals;
+    for (const auto& worker : result.workers)
+        totals.merge(worker.profile.totals);
+    return totals;
+}
+
 class FaceTilingRunner {
 public:
     FaceTilingRunner(const Problem& problem, const CliOptions& options, const string& checkpoint_path)

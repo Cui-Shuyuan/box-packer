@@ -654,7 +654,6 @@ bool Model::fits(const Tile& tile, const Layout& prior, bool require_horizontal_
         }
     }
     bool saw_horizontal_contact = false;
-    bool saw_insufficient_support = false;
     for (const auto& placed : prior) {
         if (min(tile.hi.x, placed.hi.x) - max(tile.lo.x, placed.lo.x) <= geometric_epsilon ||
             min(tile.hi.y, placed.hi.y) - max(tile.lo.y, placed.lo.y) <= geometric_epsilon)
@@ -694,8 +693,6 @@ bool Model::fits(const Tile& tile, const Layout& prior, bool require_horizontal_
                                 covered + geometric_epsilon >= support_ratio * poly_area_abs(tile.poly());
             if (enough)
                 supported = true;
-            else
-                saw_insufficient_support = true;
         }
     }
     if (!supported) {

@@ -374,6 +374,9 @@ static void test_geometric_candidates() {
     enabled.cfg.extra["rank_wide_side_contacts"] = true;
     const Model model(enabled);
     const auto shared = model.decode(seed);
+    const auto encoded = model.encode(shared);
+    check(json_dump(encoded.a().at(0).at("holes_mm"), 0) == json_dump(seed.a().at(0).at("holes_mm"), 0),
+          "checkpoint round trip changed the hole vertices");
     const auto box = find_if(enabled.parts.begin(), enabled.parts.end(),
                              [](const PartType& part) { return part.id == "box"; });
     const auto type = static_cast<size_t>(box - enabled.parts.begin());

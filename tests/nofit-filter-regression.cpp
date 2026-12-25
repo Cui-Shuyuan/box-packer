@@ -26,9 +26,7 @@ static void test_pair_event_equivalence() {
             lines.push_back(
                 {normal, point, coordinate(engine), uniform_int_distribution<int>(0, 1)(engine) != 0});
         }
-        Budget old_budget{chrono::steady_clock::time_point::max()};
         vector<double> old_angles;
-        constexpr double tolerance = 1e-9;
         for (size_t i = 0; i < lines.size(); ++i)
             for (size_t j = i + 1; j < lines.size(); ++j) {
                 const auto a = lines[i], b = lines[j];
@@ -72,7 +70,6 @@ static void test_nofit_regressions() {
     test_yaw("diagonal near miss", rect(0, 0, 12, 3), {}, Result::excluded);
     const double theta = .47;
     const auto tight = rect(0, 0, 13, 1);
-cave:;
     cavity_filter::Window tight_room{{0, 0}, {13 * cos(theta) + sin(theta), 13 * sin(theta) + cos(theta)}};
     const auto tight_parts = decompose(tight);
     Budget tight_budget{no_deadline};

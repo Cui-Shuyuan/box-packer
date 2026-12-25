@@ -2,6 +2,29 @@
 
 namespace face_tiling {
 namespace layout_graph_detail {
+static size_t pending_candidate_count(const Producer& producer) {
+    return producer.pending_candidates_compact_active ? producer.pending_candidates_compact.size()
+                                                      : producer.pending_candidates.size();
+}
+
+static void clear_pending_candidates(Producer& producer) {
+    producer.pending_candidates.clear();
+    producer.pending_candidates_compact.clear();
+    producer.pending_candidates_compact_active = false;
+    producer.pending_next = 0;
+}
+
+static size_t type_slot(const Model& model, size_t type) {
+    if (type < model.part_priority.size()) {
+        const size_t slot = model.part_priority[type];
+        if (slot < model.lazy_type_order.size() && model.lazy_type_order[slot] == type)
+            return slot;
+    }
+    const auto found = find(model.lazy_type_order.begin(), model.lazy_type_order.end(), type);
+    return found == model.lazy_type_order.end() ? type
+                                                : static_cast<size_t>(found - model.lazy_type_order.begin());
+}
+
 PlacementCursor LayoutGraphSearchState::make_cursor(size_t type) {
 
     PlacementCursor cursor;

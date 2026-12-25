@@ -715,7 +715,7 @@ static Result at_angle(const Polygon& outer, const Pieces& moving, const Pieces&
     return incomplete ? Result::unresolved : Result::possible;
 }
 
-static double inscribed_radius(const Pieces& pieces) {
+static inline double inscribed_radius(const Pieces& pieces) {
     double radius = 0;
     for (const auto& piece : pieces) {
         Vec2 center{};
@@ -737,7 +737,7 @@ struct InscribedDisk {
 // Return a disk contained in the moving part for every rotation. The disk is
 // centred at one convex piece centroid and uses that piece's minimum
 // half-plane support distance.
-static InscribedDisk moving_inscribed_disk(const Pieces& pieces) {
+static inline InscribedDisk moving_inscribed_disk(const Pieces& pieces) {
     InscribedDisk best;
     for (const auto& piece : pieces) {
         if (piece.size() < 3)
@@ -1533,14 +1533,13 @@ static bool pair_translation_may_fit(const Polygon& outer, cavity_filter::Window
     if (!domains_intersect(a, b, domain_tolerance))
         return false;
     const auto first = domain_segments(a), second = domain_segments(b);
-    bool had_overlap = false, uncertain = false;
+    bool uncertain = false;
     for (const auto& sa : first)
         for (const auto& sb : second) {
             double lo = max(sa.first, sb.first);
             double hi = min(sa.second, sb.second);
             if (lo > hi + domain_tolerance)
                 continue;
-            had_overlap = true;
             lo = max(0., lo - domain_tolerance);
             hi = min(domain_two_pi, hi + domain_tolerance);
             if (hi < lo)
@@ -2271,9 +2270,9 @@ struct Obstacle {
     mutable optional<Pieces> pieces;
 };
 
-static Result check(const Poly& poly, const Pieces& moving, double height, cavity_filter::Window room,
-                    double ceiling, const vector<Obstacle>& obstacles, bool floor_only, Budget& budget,
-                    double radius = 0.) {
+static inline Result check(const Poly& poly, const Pieces& moving, double height, cavity_filter::Window room,
+                           double ceiling, const vector<Obstacle>& obstacles, bool floor_only, Budget& budget,
+                           double radius = 0.) {
     if (height <= 2 * geometric_epsilon)
         return Result::unresolved;
     const double low = -geometric_epsilon;

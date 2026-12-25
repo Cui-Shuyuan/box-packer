@@ -32,7 +32,7 @@ static vector<Vec2> convex_hull(vector<Vec2> points) {
     return hull;
 }
 
-static Dimensions dimensions(const Poly& poly) {
+static inline Dimensions dimensions(const Poly& poly) {
     Dimensions result;
     result.area = poly_area_abs(poly);
     const auto hull = convex_hull(poly.outer);
@@ -55,8 +55,8 @@ static Dimensions dimensions(const Poly& poly) {
     return result;
 }
 
-static bool can_fit_section(const Dimensions& part, const cavity_filter::Window& bounds,
-                            long double free_area) {
+static inline bool can_fit_section(const Dimensions& part, const cavity_filter::Window& bounds,
+                                   long double free_area) {
     constexpr double guard = cavity_filter::margin;
     const double x = bounds.hi.x - bounds.lo.x + 2 * guard;
     const double y = bounds.hi.y - bounds.lo.y + 2 * guard;

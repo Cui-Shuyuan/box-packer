@@ -133,7 +133,7 @@ static LocusBounds enclose(const MotionLocus& locus, Range angle) {
             locus.circle ? Bound{0., 0.} : bound(locus.offset, angle), locus.radius};
 }
 
-static Intersections pair_bounds(const LocusBounds& a, const LocusBounds& b, Window fallback) {
+static inline Intersections pair_bounds(const LocusBounds& a, const LocusBounds& b, Window fallback) {
     if (a.circle && !b.circle)
         return pair_bounds(b, a, fallback);
     const auto u = a.track, v = b.track;
@@ -178,7 +178,8 @@ static Intersections pair_bounds(const LocusBounds& a, const LocusBounds& b, Win
     return {{(base + step).window(), (base - step).window()}, 2};
 }
 
-static Intersections pair_bounds(const MotionLocus& a, const MotionLocus& b, Range angle, Window fallback) {
+static inline Intersections pair_bounds(const MotionLocus& a, const MotionLocus& b, Range angle,
+                                        Window fallback) {
     return pair_bounds(enclose(a, angle), enclose(b, angle), fallback);
 }
 

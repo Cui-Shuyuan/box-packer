@@ -2,6 +2,180 @@
 
 namespace face_tiling {
 namespace layout_graph_detail {
+// Approximate live-heap estimates for memory accounting.  These deliberately
+// include a conservative per-entry allocator/node overhead so the report does
+// not under-count map/set/unordered containers merely because their inline
+// sizeof() is small.  They are accounting estimates, not exact allocator
+// measurements; mallinfo2/RSS are reported alongside them.
+template <class Vec> static size_t estimated_vector_bytes(const Vec& value) {
+    return value.capacity() * sizeof(typename Vec::value_type);
+}
+template <class Map> static size_t estimated_map_bytes(const Map& value) {
+    return value.size() * (sizeof(typename Map::value_type) + 3 * sizeof(void*));
+}
+template <class Set> static size_t estimated_set_bytes(const Set& value) {
+    return value.size() * (sizeof(typename Set::value_type) + 3 * sizeof(void*));
+}
+template <class Map> static size_t estimated_unordered_map_bytes(const Map& value) {
+    return value.bucket_count() * sizeof(void*) +
+           value.size() * (sizeof(typename Map::value_type) + 2 * sizeof(void*));
+}
+template <class Set> static size_t estimated_unordered_set_bytes(const Set& value) {
+    return value.bucket_count() * sizeof(void*) +
+           value.size() * (sizeof(typename Set::value_type) + 2 * sizeof(void*));
+}
+static size_t estimated_poly_bytes(const Poly& poly) {
+    size_t bytes = sizeof(Poly) + 32;
+    bytes += poly.outer.capacity() * sizeof(Vec2);
+    bytes += poly.holes.capacity() * sizeof(vector<Vec2>);
+    for (const auto& hole : poly.holes)
+        bytes += hole.capacity() * sizeof(Vec2);
+    return bytes;
+}
+static size_t estimated_dependencies_bytes(const CandidateDependencies& deps) {
+    size_t bytes = sizeof(CandidateDependencies) + 32;
+    bytes += deps.contact_owners.capacity() * sizeof(uint16_t);
+    bytes += deps.support_owners.capacity() * sizeof(uint16_t);
+    bytes += deps.pending_edges.capacity() * sizeof(ContactEdgeProvenance);
+    bytes += deps.contact_edge_ids.capacity() * sizeof(uint32_t);
+    bytes += deps.dep_versions.capacity() * sizeof(CandidateDependencies::Version);
+    return bytes;
+}
+static size_t estimated_contact_graph_bytes(const ContactGraphOverlay& graph) {
+    size_t bytes = sizeof(ContactGraphOverlay);
+    bytes += graph.added_edges.capacity() * sizeof(uint32_t);
+    bytes += graph.removed_edges.capacity() * sizeof(uint32_t);
+    return bytes;
+}
+static size_t estimated_polynomial_profile_bytes(const polynomial_fit::Profile& profile) {
+    size_t bytes = sizeof(polynomial_fit::Profile);
+    bytes += profile.bands.capacity() * sizeof(polynomial_fit::Band);
+    for (const auto& band : profile.bands)
+        bytes += band.intervals.capacity() * sizeof(pair<polynomial_fit::Curve, polynomial_fit::Curve>);
+    return bytes;
+}
+
+static Tile compact_pending_candidate_materialize(const CompactPendingCandidate& compact,
+                                                  const Model& model) {
+    if (!compact.key || compact.key->values.size() < 3)
+        throw runtime_error("compact pending candidate has no valid exact key");
+    const size_t type = static_cast<size_t>(compact.type);
+    const size_t form = compact.profile_form_index;
+    if (type >= model.shapes.size() || form >= model.shapes[type].size())
+        throw runtime_error("compact pending candidate has invalid profile form");
+    const auto& source = model.shapes[type][form];
+    Poly world = Model::rotate(source.poly, compact.profile_c, compact.profile_s);
+    const Vec2 origin{compact.profile_origin_x, compact.profile_origin_y};
+    world = translate_poly(world, origin);
+    Tile tile(type, move(world), compact.z, source.height,
+              (compact.flags & 2u) ? optional<double>(compact.third_gap) : nullopt,
+              compact.preferred_side_contacts, compact.side_overlap_score);
+    tile.exact_key = compact.key;
+    tile.dependencies = compact.dependencies;
+    tile.has_profile_pose = (compact.flags & 1u) != 0;
+    tile.profile_form_index = compact.profile_form_index;
+    tile.profile_c = compact.profile_c;
+    tile.profile_s = compact.profile_s;
+    tile.profile_origin = origin;
+    return tile;
+}
+
+static bool compact_pending_candidate_from_tile(const Tile& tile, const Model& model, bool validate_exact,
+                                                CompactPendingCandidate& out) {
+    if (!tile.exact_key || !tile.has_profile_pose || tile.type > numeric_limits<uint16_t>::max() ||
+        tile.profile_form_index > numeric_limits<uint16_t>::max())
+        return false;
+    if (tile.type >= model.shapes.size() || tile.profile_form_index >= model.shapes[tile.type].size())
+        return false;
+    const auto& source = model.shapes[tile.type][tile.profile_form_index];
+    if (tile.height != source.height)
+        return false;
+    out.type = static_cast<uint16_t>(tile.type);
+    out.profile_form_index = static_cast<uint16_t>(tile.profile_form_index);
+    out.preferred_side_contacts = static_cast<int16_t>(tile.preferred_side_contacts);
+    out.flags = (tile.has_profile_pose ? 1u : 0u) | (tile.third_gap ? 2u : 0u);
+    out.key = tile.exact_key;
+    out.dependencies = tile.dependencies;
+    out.z = tile.z;
+    out.profile_c = tile.profile_c;
+    out.profile_s = tile.profile_s;
+    out.profile_origin_x = tile.profile_origin.x;
+    out.profile_origin_y = tile.profile_origin.y;
+    out.third_gap = tile.third_gap.value_or(numeric_limits<double>::quiet_NaN());
+    out.side_overlap_score = tile.side_overlap_score;
+    if (validate_exact) {
+        const Tile rebuilt = compact_pending_candidate_materialize(out, model);
+        if (rebuilt.type != tile.type || rebuilt.z != tile.z || rebuilt.height != tile.height ||
+            rebuilt.third_gap.has_value() != tile.third_gap.has_value() ||
+            (tile.third_gap && *rebuilt.third_gap != *tile.third_gap) ||
+            rebuilt.preferred_side_contacts != tile.preferred_side_contacts ||
+            rebuilt.side_overlap_score != tile.side_overlap_score ||
+            rebuilt.profile_form_index != tile.profile_form_index || rebuilt.profile_c != tile.profile_c ||
+            rebuilt.profile_s != tile.profile_s || rebuilt.profile_origin.x != tile.profile_origin.x ||
+            rebuilt.profile_origin.y != tile.profile_origin.y || rebuilt.exact_key != tile.exact_key ||
+            rebuilt.dependencies != tile.dependencies ||
+            !tile_poly_exactly_equal(rebuilt.poly(), tile.poly()))
+            return false;
+    }
+    return true;
+}
+
+static Tile take_pending_candidate(Producer& producer, const Model& model) {
+    if (producer.pending_candidates_compact_active) {
+        const auto& compact = producer.pending_candidates_compact[producer.pending_next++];
+        return compact_pending_candidate_materialize(compact, model);
+    }
+    return move(producer.pending_candidates[producer.pending_next++]);
+}
+
+static void compact_pending_candidate_suffix(Producer& producer, const Model& model, bool enabled,
+                                             bool validate_exact) {
+    if (!enabled || producer.pending_candidates_compact_active)
+        return;
+    if (producer.pending_next >= producer.pending_candidates.size())
+        return;
+    vector<CompactPendingCandidate> compact;
+    compact.reserve(producer.pending_candidates.size() - producer.pending_next);
+    for (size_t i = producer.pending_next; i < producer.pending_candidates.size(); ++i) {
+        CompactPendingCandidate entry;
+        if (!compact_pending_candidate_from_tile(producer.pending_candidates[i], model, validate_exact,
+                                                 entry))
+            return;
+        compact.push_back(move(entry));
+    }
+    producer.pending_candidates_compact = move(compact);
+    producer.pending_candidates.clear();
+    producer.pending_candidates.shrink_to_fit();
+    producer.pending_candidates_compact_active = true;
+    producer.pending_next = 0;
+}
+
+static Key key_drop_one(const Key& full, size_t drop_index) {
+    vector<SharedTileKey> keys;
+    keys.reserve(full.tiles.size() > 0 ? full.tiles.size() - 1 : 0);
+    for (size_t i = 0; i < full.tiles.size(); ++i)
+        if (i != drop_index)
+            keys.push_back(full.tiles[i]);
+    sort(keys.begin(), keys.end(), tile_key_less);
+    Key key;
+    key.tiles = move(keys);
+    key.prepare_hash();
+    return key;
+}
+
+static optional<size_t> next_type(const Model& model, const Layout& layout) {
+    const auto remaining = remaining_counts(model, layout);
+    if (!model.lazy_type_order.empty()) {
+        for (size_t type : model.lazy_type_order)
+            if (type < remaining.size() && remaining[type] > 0)
+                return type;
+    }
+    for (size_t type = 0; type < remaining.size(); ++type)
+        if (remaining[type] > 0)
+            return type;
+    return nullopt;
+}
+
 void LayoutGraphSearchState::frontier_notify_all() {
 
     if (use_node_frontier)

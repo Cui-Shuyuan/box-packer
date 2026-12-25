@@ -251,7 +251,6 @@ public:
 
     size_t estimated_bytes() const {
         size_t bytes = sizeof(*this);
-        constexpr size_t pointer_bytes = sizeof(void*);
         constexpr size_t node_id_bytes = sizeof(NodeId);
         for (const auto& [hash, entries] : full_buckets_) {
             bytes += sizeof(hash) + sizeof(entries) + entries.capacity() * sizeof(FullKeyEntry);

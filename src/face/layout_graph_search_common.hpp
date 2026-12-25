@@ -8,5 +8,4 @@ namespace face_tiling {
 #include "face/face_parallel.hpp"
 #include "face/single_step_layout_index.hpp"
 #include "face/face_layout_graph.hpp"
-#include "face/face_checkpoint.hpp"
 } // namespace face_tiling

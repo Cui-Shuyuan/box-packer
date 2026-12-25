@@ -5,7 +5,7 @@ namespace contact_bands {
 
 // Approximate contiguous outline segments for locating faces. Track the
 // maximum residual so the approximation consumes part of the contact budget.
-static vector<SideFace> fitted_faces(const Poly& shape, double tolerance) {
+static inline vector<SideFace> fitted_faces(const Poly& shape, double tolerance) {
     // With an authoritative curve profile, never fit new chords across the
     // derived point ring. Straight curve edges are exact; circular arcs are
     // handled by typed arc/circle contacts rather than tangent SideFaces.
@@ -63,13 +63,13 @@ static vector<SideFace> fitted_faces(const Poly& shape, double tolerance) {
     return faces;
 }
 
-static bool directions_match(const SideFace& moving, const SideFace& target) {
+static inline bool directions_match(const SideFace& moving, const SideFace& target) {
     // The endpoint gaps provide the final angular constraint.
     return dot2(moving.normal, target.normal) < 0 && abs(cross2(moving.normal, target.normal)) <= .12;
 }
 
-static optional<pair<double, double>> offset_band(const SideFace& moving, const SideFace& target,
-                                                  double tolerance) {
+static inline optional<pair<double, double>> offset_band(const SideFace& moving, const SideFace& target,
+                                                         double tolerance) {
     const double a = dot2(target.normal, moving.a) - target.offset;
     const double b = dot2(target.normal, moving.b) - target.offset;
     const double lower = -min(a, b);
@@ -79,8 +79,8 @@ static optional<pair<double, double>> offset_band(const SideFace& moving, const 
     return pair{lower, max(lower, upper)};
 }
 
-static optional<Vec2> nominal_origin(const SideFace& moving_a, const SideFace& target_a,
-                                     const SideFace& moving_b, const SideFace& target_b) {
+static inline optional<Vec2> nominal_origin(const SideFace& moving_a, const SideFace& target_a,
+                                            const SideFace& moving_b, const SideFace& target_b) {
     const Vec2 a = target_a.normal, b = target_b.normal;
     const double determinant = cross2(a, b);
     if (abs(determinant) < 1e-6)
@@ -92,8 +92,8 @@ static optional<Vec2> nominal_origin(const SideFace& moving_a, const SideFace& t
     return Vec2{(x * b.y - a.y * y) / determinant, (a.x * y - x * b.x) / determinant};
 }
 
-static vector<Vec2> translation_domain(pair<double, double> a, pair<double, double> b, Vec2 u, Vec2 v,
-                                       Vec2 lo, Vec2 hi) {
+static inline vector<Vec2> translation_domain(pair<double, double> a, pair<double, double> b, Vec2 u, Vec2 v,
+                                              Vec2 lo, Vec2 hi) {
     const double determinant = cross2(u, v);
     auto solve = [&](double x, double y) {
         return Vec2{(x * v.y - u.y * y) / determinant, (u.x * y - x * v.x) / determinant};

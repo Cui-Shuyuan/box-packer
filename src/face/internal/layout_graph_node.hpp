@@ -205,7 +205,7 @@ static bool same_retry_op(const RetryOp& a, const RetryOp& b) {
            a.repair_move == b.repair_move;
 }
 // Caller holds node.mu.
-static void push_retry_op_locked(Node& node, const RetryOp& op) {
+static inline void push_retry_op_locked(Node& node, const RetryOp& op) {
     for (const auto& existing : node.retry_ops)
         if (same_retry_op(existing, op))
             return;

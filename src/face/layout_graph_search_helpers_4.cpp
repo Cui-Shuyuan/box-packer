@@ -2,6 +2,180 @@
 
 namespace face_tiling {
 namespace layout_graph_detail {
+static bool cold_geometry_reconstructs_exactly(const CompactTile& compact, const Model& model) {
+    if (!(compact.flags & 1u) || !compact.key || !compact.geometry || compact.key->values.size() < 3)
+        return false;
+    const size_t type = static_cast<size_t>(compact.key->values[0]);
+    const size_t form = compact.profile_form_index;
+    if (type >= model.shapes.size() || form >= model.shapes[type].size())
+        return false;
+    Poly rebuilt = Model::rotate(model.shapes[type][form].poly, compact.profile_c, compact.profile_s);
+    const Vec2 origin{compact.profile_origin_x, compact.profile_origin_y};
+    rebuilt = translate_poly(rebuilt, origin);
+    return tile_poly_exactly_equal(rebuilt, *compact.geometry);
+}
+
+static vector<ColdTile> make_cold_tiles(const CompactLayout& compact) {
+    vector<ColdTile> cold;
+    cold.reserve(compact.tiles.size());
+    for (const auto& entry : compact.tiles) {
+        ColdTile tile;
+        tile.profile_form_index = entry.profile_form_index;
+        tile.preferred_side_contacts = entry.preferred_side_contacts;
+        tile.flags = entry.flags;
+        tile.key = entry.key;
+        tile.dependencies = entry.dependencies;
+        tile.profile_c = entry.profile_c;
+        tile.profile_s = entry.profile_s;
+        tile.profile_origin_x = entry.profile_origin_x;
+        tile.profile_origin_y = entry.profile_origin_y;
+        if (entry.flags & 2u)
+            tile.third_gap = entry.third_gap;
+        tile.side_overlap_score = entry.side_overlap_score;
+        cold.push_back(move(tile));
+    }
+    return cold;
+}
+
+static bool cold_dependencies_equal(const shared_ptr<const CandidateDependencies>& a,
+                                    const shared_ptr<const CandidateDependencies>& b) {
+    if (a == b)
+        return true;
+    if (!a || !b)
+        return false;
+    if (a->contact_owners != b->contact_owners || a->support_owners != b->support_owners ||
+        a->pending_edges != b->pending_edges || a->contact_edge_ids != b->contact_edge_ids ||
+        a->dep_versions != b->dep_versions)
+        return false;
+    return true;
+}
+
+// Validate a hydrated cold Tile against the exact CompactTile snapshot that
+// was present immediately before release.  The caller separately verifies
+// profile-derived polygons bit-for-bit; geometry identity itself is logical
+// exact_key identity, never a fresh shared_ptr address.
+static bool cold_tile_matches_compact(const Tile& tile, const CompactTile& compact) {
+    if (!compact.key || !tile.exact_key)
+        return false;
+    if (tile.exact_key != compact.key)
+        return false;
+    if (tile.type != static_cast<size_t>(compact.type))
+        return false;
+    if (tile.has_profile_pose != ((compact.flags & 1u) != 0))
+        return false;
+    if (tile.profile_form_index != compact.profile_form_index)
+        return false;
+    if (tile.profile_c != compact.profile_c || tile.profile_s != compact.profile_s)
+        return false;
+    if (tile.profile_origin.x != compact.profile_origin_x ||
+        tile.profile_origin.y != compact.profile_origin_y)
+        return false;
+    if (tile.preferred_side_contacts != compact.preferred_side_contacts)
+        return false;
+    if (tile.side_overlap_score != compact.side_overlap_score)
+        return false;
+    const bool has_third = (compact.flags & 2u) != 0;
+    if (tile.third_gap.has_value() != has_third)
+        return false;
+    if (has_third && *tile.third_gap != compact.third_gap)
+        return false;
+    if (!cold_dependencies_equal(tile.dependencies, compact.dependencies))
+        return false;
+    return true;
+}
+
+// Contact-window blocker filter.  It only shortlists candidate parts; actual
+// node acceptance still uses exact collision checks.
+static vector<size_t> find_target_blockers(const Model& model, const Layout& layout, size_t target_type,
+                                           chrono::steady_clock::time_point deadline) {
+    if (layout.empty() || target_type >= model.shapes.size())
+        return {};
+    vector<double> weight(layout.size(), 0.);
+    auto overlap_2d = [](double alo_x, double alo_y, double ahi_x, double ahi_y, double blo_x, double blo_y,
+                         double bhi_x, double bhi_y) {
+        return min(ahi_x, bhi_x) - max(alo_x, blo_x) > graph_epsilon &&
+               min(ahi_y, bhi_y) - max(alo_y, blo_y) > graph_epsilon;
+    };
+    size_t windows_checked = 0;
+    for (const auto& form : model.shapes[target_type]) {
+        if (!model.height_ok(form.height))
+            continue;
+        double form_lo_x = form.poly.outer.front().x, form_lo_y = form.poly.outer.front().y;
+        double form_hi_x = form_lo_x, form_hi_y = form_lo_y;
+        for (Vec2 p : form.poly.outer) {
+            form_lo_x = min(form_lo_x, p.x);
+            form_lo_y = min(form_lo_y, p.y);
+            form_hi_x = max(form_hi_x, p.x);
+            form_hi_y = max(form_hi_y, p.y);
+        }
+        const double tw = form_hi_x - form_lo_x, th = form_hi_y - form_lo_y;
+        if (!(tw > graph_epsilon && th > graph_epsilon))
+            continue;
+        vector<double> levels{0., max(0., model.input.zmax - form.height)};
+        for (const auto& tile : layout) {
+            for (double z : {tile.z, tile.top(), tile.z - form.height, tile.top() - form.height}) {
+                if (z >= -graph_epsilon && z + form.height <= model.input.zmax + graph_epsilon)
+                    levels.push_back(clamp(z, 0., max(0., model.input.zmax - form.height)));
+            }
+        }
+        sort(levels.begin(), levels.end());
+        levels.erase(unique(levels.begin(), levels.end(),
+                            [](double a, double b) { return abs(a - b) <= graph_epsilon; }),
+                     levels.end());
+        for (size_t li = 0; li < levels.size(); ++li) {
+            if ((windows_checked++ & 255) == 0 && chrono::steady_clock::now() >= deadline)
+                break;
+            const double z = levels[li];
+            for (size_t obstacle_index = 0; obstacle_index < layout.size(); ++obstacle_index) {
+                const auto& obstacle = layout[obstacle_index];
+                const array<pair<double, double>, 4> anchors{{{obstacle.lo.x - tw, obstacle.lo.y},
+                                                              {obstacle.hi.x, obstacle.lo.y},
+                                                              {obstacle.lo.x, obstacle.hi.y - th},
+                                                              {obstacle.hi.x - tw, obstacle.hi.y - th}}};
+                for (const auto& [raw_x, raw_y] : anchors) {
+                    const double x = clamp(raw_x, 0., max(0., model.width - tw));
+                    const double y = clamp(raw_y, 0., max(0., model.depth - th));
+                    vector<size_t> blockers;
+                    for (size_t j = 0; j < layout.size(); ++j) {
+                        const auto& tile = layout[j];
+                        if (min(z + form.height, tile.top()) - max(z, tile.z) <= graph_epsilon)
+                            continue;
+                        if (overlap_2d(x, y, x + tw, y + th, tile.lo.x, tile.lo.y, tile.hi.x, tile.hi.y))
+                            blockers.push_back(j);
+                    }
+                    if (blockers.empty() || blockers.size() > 6)
+                        continue;
+                    const double contribution = 1.0 / static_cast<double>(blockers.size());
+                    for (size_t index : blockers)
+                        weight[index] += contribution;
+                }
+            }
+        }
+    }
+    vector<size_t> order(layout.size());
+    iota(order.begin(), order.end(), 0);
+    const bool remove_small_first = model.input.cfg.extra.at("layout_graph_remove_small_first").b(true);
+    stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (weight[a] != weight[b])
+            return weight[a] > weight[b];
+        if (remove_small_first)
+            return layout[a].footprint_area < layout[b].footprint_area;
+        return layout[a].footprint_area > layout[b].footprint_area;
+    });
+    vector<size_t> result;
+    for (size_t index : order) {
+        if (result.size() >= 12)
+            break;
+        if (weight[index] > 0.)
+            result.push_back(index);
+    }
+    // Always give the first placed part a chance even when the target-window
+    // heuristic cannot localise a small-blocker window.
+    if (result.empty() || find(result.begin(), result.end(), 0) == result.end())
+        result.push_back(0);
+    return result;
+}
+
 void LayoutGraphSearchState::process_blocker_scan(Task task) {
 
     auto node = task.node;

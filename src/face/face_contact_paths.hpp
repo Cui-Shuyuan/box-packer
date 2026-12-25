@@ -173,8 +173,8 @@ static Angles interval(double start, double finish) {
 
 static Angles intersection(const Angles& a, const Angles& b) {
     Angles result;
-    for (const auto [lo, hi] : a)
-        for (const auto [left, right] : b) {
+    for (const auto& [lo, hi] : a)
+        for (const auto& [left, right] : b) {
             const double start = max(lo, left);
             const double end = min(hi, right);
             if (start <= end)

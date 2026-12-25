@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $bin = Join-Path $PSScriptRoot 'bin'
 $scratch = Join-Path $PSScriptRoot '.build-tmp'
 New-Item -ItemType Directory -Force -Path $bin, $scratch | Out-Null
-$flags = @('-std=c++20', '-O3', '-DNDEBUG', '-pthread', '-static', "-I$PSScriptRoot/src")
+$flags = @('-std=c++20', '-Wall', '-O3', '-DNDEBUG', '-pthread', '-static', "-I$PSScriptRoot/src")
 if ($Fast) {
     # Build for the machine running the compiler. Do not distribute this binary
     # to a machine with a different CPU feature set.

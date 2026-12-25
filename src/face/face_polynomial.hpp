@@ -192,7 +192,7 @@ static void fit_band(Profile& result, const vector<Section>& source, size_t from
     result.bands.push_back(move(band));
 }
 
-static Profile build(const Poly& shape, double tolerance, unsigned maximum_degree) {
+static inline Profile build(const Poly& shape, double tolerance, unsigned maximum_degree) {
     if (!isfinite(tolerance) || tolerance <= boundary_guard || maximum_degree < 1 || maximum_degree > 5)
         throw runtime_error("Invalid polynomial fit tolerance or degree");
     sweep::Sections sections(shape, {1, 0}, {0, 0});
@@ -220,7 +220,7 @@ static Profile build(const Poly& shape, double tolerance, unsigned maximum_degre
 
 enum Classification : uint32_t { outside = 0, inside = 1, uncertain = 2 };
 
-static Classification classify(const Profile& profile, Vec2 point) {
+static inline Classification classify(const Profile& profile, Vec2 point) {
     const auto& bands = profile.bands;
     if (bands.empty())
         return uncertain;
@@ -249,7 +249,7 @@ static Classification classify(const Profile& profile, Vec2 point) {
 // the caller must fall back to exact geometry.
 enum PairVerdict : uint32_t { pair_separated = 0, pair_overlapping = 1, pair_unresolved = 2 };
 
-static void prepare_derivative_bounds(Profile& profile) {
+static inline void prepare_derivative_bounds(Profile& profile) {
     for (auto& band : profile.bands) {
         for (auto& [left, right] : band.intervals) {
             for (Curve* curve : {&left, &right}) {
@@ -301,7 +301,7 @@ static PairVerdict interval_pair(const Curve& a_left, const Curve& a_right, cons
     return uncertain ? pair_unresolved : pair_separated;
 }
 
-static PairVerdict overlap(const Profile& a, const Profile& b, Vec2 offset = {}) {
+static inline PairVerdict overlap(const Profile& a, const Profile& b, Vec2 offset = {}) {
     if (a.bands.empty() || b.bands.empty())
         return pair_unresolved;
     size_t ai = 0, bi = 0;

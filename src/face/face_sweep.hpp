@@ -189,8 +189,8 @@ static void nonnegative_polynomial(vector<Range>& out, long double origin, long 
     }
 }
 
-static vector<Range> covered_support(const Poly& shape, const Poly& stand, Vec2 axis, Vec2 offset,
-                                     Range domain, double minimum_area) {
+static inline vector<Range> covered_support(const Poly& shape, const Poly& stand, Vec2 axis, Vec2 offset,
+                                            Range domain, double minimum_area) {
     vector<AreaEvent> events;
     for_span_pairs(shape, stand, axis, offset, [&](const Span& a, const Span& b, double height) {
         add_ramp(events, b.left0 - a.right0, b.left1 - a.right1, height);

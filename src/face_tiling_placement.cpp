@@ -486,7 +486,7 @@ vector<Tile> Model::placements(const Layout& prior, uint64_t& match_count,
                             yaw_list.emplace_back(1.0, 0.0);
                         } else {
                             if (geometric_packing && !nominal_three_contacts)
-                                for (const auto direction : array<pair<double, double>, 4>{
+                                for (const auto& direction : array<pair<double, double>, 4>{
                                          pair{1., 0.}, pair{0., 1.}, pair{-1., 0.}, pair{0., -1.}}) {
                                     distinct.emplace(mm2um(direction.first), mm2um(direction.second));
                                     yaw_list.push_back(direction);
@@ -1667,7 +1667,7 @@ Json Model::encode(const Layout& layout) const {
             for (const auto& ring : t.poly().holes) {
                 Json vertices(Json::Array{});
                 for (Vec2 q : ring)
-                    vertices.push_back(Json::Array{q.x, q.y});
+                    vertices.a().emplace_back(Json::Array{q.x, q.y});
                 holes.push_back(move(vertices));
             }
             entry["holes_mm"] = move(holes);

@@ -388,7 +388,7 @@ public:
 
 // A necessary translation condition for an overlap area. The two bounding
 // boxes can overstate actual overlap; surviving poses still use exact outlines.
-static optional<Window> horizontal_support_window(Window fixed, Window moving, double min_area) {
+static inline optional<Window> horizontal_support_window(Window fixed, Window moving, double min_area) {
     const double x = min(fixed.hi.x - fixed.lo.x, moving.hi.x - moving.lo.x);
     const double y = min(fixed.hi.y - fixed.lo.y, moving.hi.y - moving.lo.y);
     if (x <= 0 || y <= 0 || x * y < min_area)
@@ -442,8 +442,8 @@ public:
     }
 };
 
-static Window translation_window(const SideFace& moving, const SideFace& target, double target_offset,
-                                 double tolerance) {
+static inline Window translation_window(const SideFace& moving, const SideFace& target, double target_offset,
+                                        double tolerance) {
     const Vec2 delta = moving.b - moving.a;
     const double length = len2(delta);
     const Vec2 tangent = delta / length;

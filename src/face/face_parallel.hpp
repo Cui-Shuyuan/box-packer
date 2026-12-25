@@ -308,13 +308,6 @@ struct DfsResult {
     size_t max_non_deferred = 0;
 };
 
-static PhaseTotals collect_profiles(const DfsResult& result) {
-    PhaseTotals totals;
-    for (const auto& worker : result.workers)
-        totals.merge(worker.profile.totals);
-    return totals;
-}
-
 static double layout_height(const Layout& placed) {
     double height = 0;
     for (const auto& tile : placed)
@@ -868,11 +861,12 @@ static DfsResult search_first(const Model& model, GlobalVisited& visited, vector
                  << " exact_checks=" << cur_exact_checks << " d_exact_checks=" << d_exact_checks
                  << " exact_checks_per_sec=" << (double(d_exact_checks) / interval_sec)
                  << " exact_prunes=" << cur_exact_prunes << " d_exact_prunes=" << d_exact_prunes
-                 << " exact_unresolved=" << cur_exact_unresolved << " exact_in_flight_est="
+                 << " exact_unresolved=" << cur_exact_unresolved
+                 << " d_exact_unresolved=" << d_exact_unresolved << " exact_in_flight_est="
                  << (cur_exact_checks >= cur_exact_prunes + cur_exact_unresolved
                          ? cur_exact_checks - cur_exact_prunes - cur_exact_unresolved
                          : 0)
-                 << " exact_timeouts=" << cur_exact_timeouts
+                 << " exact_timeouts=" << cur_exact_timeouts << " d_exact_timeouts=" << d_exact_timeouts
                  << " exact_worker_sec=" << (double(cur_exact_ns) * 1e-9)
                  << " d_exact_worker_sec=" << d_exact_worker_sec
                  << " exact_worker_share_pct=" << exact_worker_share_pct;
@@ -1328,131 +1322,3 @@ public:
         ++slot->active;
     }
 };
-
-static vector<int> layout_graph_remaining(const Model& model, const Layout& layout) {
-    vector<int> remaining(model.input.parts.size());
-    for (size_t t = 0; t < remaining.size(); ++t)
-        remaining[t] = model.input.parts[t].quantity;
-    for (const auto& tile : layout) {
-        if (tile.type < remaining.size())
-            --remaining[tile.type];
-    }
-    return remaining;
-}
-
-static optional<size_t> layout_graph_next_type(const Model& model, const Layout& layout) {
-    const auto remaining = layout_graph_remaining(model, layout);
-    auto consider = [&](size_t type) -> optional<size_t> {
-        return type < remaining.size() && remaining[type] > 0 ? optional<size_t>(type) : nullopt;
-    };
-    if (!model.lazy_type_order.empty()) {
-        for (size_t type : model.lazy_type_order)
-            if (auto found = consider(type))
-                return found;
-    }
-    for (size_t type = 0; type < remaining.size(); ++type)
-        if (auto found = consider(type))
-            return found;
-    return nullopt;
-}
-
-static size_t layout_graph_type_slot(const Model& model, size_t type) {
-    if (type < model.part_priority.size()) {
-        const size_t slot = model.part_priority[type];
-        if (slot < model.lazy_type_order.size() && model.lazy_type_order[slot] == type)
-            return slot;
-    }
-    const auto found = find(model.lazy_type_order.begin(), model.lazy_type_order.end(), type);
-    if (found != model.lazy_type_order.end())
-        return static_cast<size_t>(found - model.lazy_type_order.begin());
-    return type;
-}
-
-static bool layout_graph_validate_prefix(const Model& model, const Layout& layout, bool require_complete) {
-    vector<int> remaining(model.input.parts.size());
-    for (size_t t = 0; t < remaining.size(); ++t)
-        remaining[t] = model.input.parts[t].quantity;
-    Layout prior;
-    prior.reserve(layout.size());
-    for (const auto& tile : layout) {
-        if (tile.type >= remaining.size() || --remaining[tile.type] < 0)
-            return false;
-        if (!model.fits(tile, prior, true))
-            return false;
-        prior.push_back(tile);
-    }
-    if (require_complete)
-        return all_of(remaining.begin(), remaining.end(), [](int count) { return count == 0; });
-    return true;
-}
-
-static vector<size_t> layout_graph_support_closure(const Model& model, const Layout& layout,
-                                                   vector<size_t> released) {
-    vector<char> removed(layout.size(), 0);
-    for (size_t index : released)
-        if (index < layout.size())
-            removed[index] = 1;
-    for (;;) {
-        bool changed = false;
-        Layout prior;
-        for (size_t i = 0; i < layout.size(); ++i) {
-            if (removed[i])
-                continue;
-            if (!model.fits(layout[i], prior, true)) {
-                removed[i] = 1;
-                changed = true;
-                break;
-            }
-            prior.push_back(layout[i]);
-        }
-        if (!changed)
-            break;
-    }
-    vector<size_t> closure;
-    for (size_t i = 0; i < layout.size(); ++i)
-        if (removed[i])
-            closure.push_back(i);
-    return closure;
-}
-
-static bool layout_graph_same_pose(const Tile& a, const Tile& b) {
-    return a.type == b.type && tile_pose_version(a) == tile_pose_version(b);
-}
-
-static LayoutGraphAudit layout_graph_make_audit(const string& kind, size_t target_type, const Layout& before,
-                                                const Layout& after, double elapsed_sec, bool new_layout) {
-    LayoutGraphAudit audit;
-    audit.kind = kind;
-    audit.target_type = target_type;
-    audit.before = before;
-    audit.after = after;
-    audit.new_layout = new_layout;
-    audit.elapsed_sec = elapsed_sec;
-    audit.target_added = after.size() > before.size() ? after.size() - before.size() : 0;
-    map<pair<size_t, uint64_t>, deque<size_t>> buckets;
-    for (size_t i = 0; i < after.size(); ++i)
-        buckets[{after[i].type, tile_pose_version(after[i])}].push_back(i);
-    vector<char> used(after.size(), 0);
-    for (size_t i = 0; i < before.size(); ++i) {
-        auto found = buckets.find({before[i].type, tile_pose_version(before[i])});
-        if (found != buckets.end() && !found->second.empty()) {
-            used[found->second.front()] = 1;
-            found->second.pop_front();
-            ++audit.preserved;
-        } else if (find_if(after.begin(), after.end(), [&](const Tile& tile) {
-                       return layout_graph_same_pose(before[i], tile);
-                   }) != after.end()) {
-            ++audit.preserved;
-        } else {
-            audit.changed_from.push_back(i);
-        }
-    }
-    for (size_t i = 0; i < after.size(); ++i)
-        if (!used[i])
-            audit.changed_to.push_back(i);
-    return audit;
-}
-
-static void layout_graph_apply_profile(const vector<Tile>& ignored) {
-    (void)ignored;
-}

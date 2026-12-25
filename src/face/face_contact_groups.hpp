@@ -66,7 +66,7 @@ static bool same_primitive(const ContourFeature& a, const ContourFeature& b, con
 // The flipped form already includes the mirror. Prove that a proper planar
 // rotation and translation align both the collision geometry and the fitted
 // primitives. A matching exterior alone says nothing about cutouts.
-static bool same_fitted_form(const Form& original, const Form& flipped) {
+static inline bool same_fitted_form(const Form& original, const Form& flipped) {
     if (!original.contour_features || !flipped.contour_features || original.height != flipped.height)
         return false;
     const auto& a = original.poly.outer;

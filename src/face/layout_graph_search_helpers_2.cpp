@@ -2,6 +2,149 @@
 
 namespace face_tiling {
 namespace layout_graph_detail {
+static CompactLayout make_compact_layout(const Layout& layout) {
+    CompactLayout compact;
+    compact.tiles.reserve(layout.size());
+    for (const auto& tile : layout) {
+        if (!tile.exact_key)
+            throw runtime_error("cannot compact a tile without exact_key");
+        CompactTile entry;
+        entry.type = static_cast<uint16_t>(tile.type);
+        entry.profile_form_index = static_cast<uint16_t>(tile.profile_form_index);
+        entry.preferred_side_contacts = static_cast<int16_t>(tile.preferred_side_contacts);
+        entry.flags = (tile.has_profile_pose ? 1u : 0u) | (tile.third_gap ? 2u : 0u);
+        entry.key = tile.exact_key;
+        entry.geometry = tile.geometry;
+        entry.dependencies = tile.dependencies;
+        entry.profile_c = tile.profile_c;
+        entry.profile_s = tile.profile_s;
+        entry.profile_origin_x = tile.profile_origin.x;
+        entry.profile_origin_y = tile.profile_origin.y;
+        if (tile.third_gap)
+            entry.third_gap = *tile.third_gap;
+        entry.side_overlap_score = tile.side_overlap_score;
+        compact.tiles.push_back(move(entry));
+    }
+    return compact;
+}
+
+static bool inventory_complete(const Model& model, const Layout& layout) {
+    auto remaining = remaining_counts(model, layout);
+    return all_of(remaining.begin(), remaining.end(), [](int count) { return count == 0; });
+}
+
+static bool layout_has_floating_part(const Layout& layout) {
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const auto& tile = layout[i];
+        if (tile.z <= graph_epsilon)
+            continue;
+        bool bottom_contact = false;
+        for (size_t j = 0; j < layout.size(); ++j) {
+            if (i == j)
+                continue;
+            const auto& other = layout[j];
+            if (abs(other.top() - tile.z) > graph_epsilon)
+                continue;
+            if (sweep::overlap(tile.poly(), other.poly())) {
+                bottom_contact = true;
+                break;
+            }
+        }
+        if (!bottom_contact)
+            return true;
+    }
+    return false;
+}
+
+// Vertical drop after a complete floating layout is found.  The drop itself is
+// post-processing and is not counted as a graph adjustment.
+static optional<Layout> drop_and_validate(const Model& model, const Layout& floating, string& reason) {
+    Layout box = floating;
+    vector<size_t> order(box.size());
+    iota(order.begin(), order.end(), 0);
+    stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (abs(box[a].z - box[b].z) > graph_epsilon)
+            return box[a].z < box[b].z;
+        if (box[a].type != box[b].type)
+            return box[a].type < box[b].type;
+        return tile_pose_version(box[a]) < tile_pose_version(box[b]);
+    });
+    for (size_t index : order) {
+        Tile tile = box[index];
+        double lowest = 0.;
+        for (size_t j = 0; j < box.size(); ++j) {
+            if (j == index)
+                continue;
+            const auto& other = box[j];
+            if (!sweep::overlap(tile.poly(), other.poly()))
+                continue;
+            if (other.top() <= tile.z + graph_epsilon)
+                lowest = max(lowest, other.top());
+            else if (other.z < tile.top() - graph_epsilon && other.top() > tile.z + graph_epsilon) {
+                reason = "complete floating layout contains a vertical collision";
+                return nullopt;
+            }
+        }
+        tile.z = lowest;
+        box[index] = tile;
+    }
+    stable_sort(box.begin(), box.end(), [&](const Tile& a, const Tile& b) {
+        if (abs(a.z - b.z) > graph_epsilon)
+            return a.z < b.z;
+        if (a.type != b.type)
+            return a.type < b.type;
+        return tile_pose_version(a) < tile_pose_version(b);
+    });
+    Layout prior;
+    prior.reserve(box.size());
+    for (size_t i = 0; i < box.size(); ++i) {
+        if (!model.fits(box[i], prior, true, nullptr, nullptr, true)) {
+            reason = "gravity-dropped layout failed bounds/collision recheck at part " + to_string(i + 1);
+            return nullopt;
+        }
+        prior.push_back(box[i]);
+    }
+    return box;
+}
+
+static bool layout_graph_same_pose(const Tile& a, const Tile& b) {
+    return a.type == b.type && tile_pose_version(a) == tile_pose_version(b);
+}
+
+static LayoutGraphAudit layout_graph_make_audit(const string& kind, size_t target_type, const Layout& before,
+                                                const Layout& after, double elapsed_sec, bool new_layout) {
+    LayoutGraphAudit audit;
+    audit.kind = kind;
+    audit.target_type = target_type;
+    audit.before = before;
+    audit.after = after;
+    audit.new_layout = new_layout;
+    audit.elapsed_sec = elapsed_sec;
+    audit.target_added = after.size() > before.size() ? after.size() - before.size() : 0;
+    map<pair<size_t, uint64_t>, deque<size_t>> buckets;
+    for (size_t i = 0; i < after.size(); ++i)
+        buckets[{after[i].type, tile_pose_version(after[i])}].push_back(i);
+    vector<char> used(after.size(), 0);
+    for (size_t i = 0; i < before.size(); ++i) {
+        auto found = buckets.find({before[i].type, tile_pose_version(before[i])});
+        if (found != buckets.end() && !found->second.empty()) {
+            used[found->second.front()] = 1;
+            found->second.pop_front();
+            ++audit.preserved;
+        } else if (find_if(after.begin(), after.end(), [&](const Tile& tile) {
+                       return layout_graph_same_pose(before[i], tile);
+                   }) != after.end()) {
+            ++audit.preserved;
+        } else {
+            audit.changed_from.push_back(i);
+        }
+    }
+    for (size_t i = 0; i < after.size(); ++i)
+        if (!used[i])
+            audit.changed_to.push_back(i);
+    return audit;
+}
+
 bool LayoutGraphSearchState::schedule_move(const shared_ptr<Node>& node, size_t move_index,
                                            size_t continuation_target, bool force_boost, bool repair_move) {
 
