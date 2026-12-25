@@ -154,3 +154,7 @@ tools/          preprocessing and diagnostic utilities
 schemas/        canonical input JSON schema
 docs/           architecture, development and input documentation
 ```
+
+## License
+
+Copyright (c) 2026 Cui-Shuyuan. Licensed under the [MIT License](LICENSE).
