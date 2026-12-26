@@ -65,7 +65,7 @@ struct CaptureBackend : Backend {
     Pieces solids;
     std::vector<Line> lines;
     size_t calls = 0;
-    std::optional<Result> try_any_yaw(const Polygon&, const Pieces& moving, const Pieces& all_solids,
+    std::optional<Result> try_any_yaw(const Polygon&, const Pieces&, const Pieces& all_solids,
                                       cavity_filter::Window, const std::vector<Line>& support_lines,
                                       Budget&) override {
         ++calls;

@@ -9,7 +9,7 @@
 
 CXX ?= g++
 JOBS ?= $(shell nproc 2>/dev/null || echo 1)
-CXXFLAGS ?= -std=c++20 -Wall -O3 -DNDEBUG -pthread
+CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wpedantic -O3 -DNDEBUG -pthread
 CPPFLAGS += -Isrc
 BUILD_DIR ?= .build-tmp
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -46,7 +46,7 @@ CPP_TEST_NAMES := face-cavity-filter face-cavity-production-localization \
 	face-nofit-backend face-nofit-gate-options face-sweep nofit-filter-regression \
 	contact-tolerance
 CPP_TEST_BINS := $(addprefix $(BUILD_DIR)/cpp-tests/,$(CPP_TEST_NAMES))
-CPP_TEST_CXXFLAGS ?= -std=c++20 -Wall -O1 -pthread -Isrc -MMD -MP
+CPP_TEST_CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wpedantic -O1 -pthread -Isrc -MMD -MP
 CPP_TEST_DEPS := $(CPP_TEST_BINS:=.d)
 
 .PHONY: all cavity-packer test test-cpp-build test-cpp clean help

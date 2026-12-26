@@ -18,11 +18,11 @@ struct Poly {
     std::vector<std::vector<Vec2>> holes;
     // Authoritative line/arc boundary.  outer/holes are a derived, error-bounded
     // point cache used by broad-phase and legacy acceleration code only.
-    std::shared_ptr<const curve_geom::Profile> curve;
+    std::shared_ptr<const curve_geom::Profile> curve{};
     // Lazily built line-only profile for legacy Poly literals that predate the
     // curve field. Stored on the object to avoid temporaries aliasing each
     // other in expressions with multiple effective_curve() arguments.
-    mutable std::shared_ptr<const curve_geom::Profile> fallback_curve;
+    mutable std::shared_ptr<const curve_geom::Profile> fallback_curve{};
     bool empty() const {
         return outer.size() < 3;
     }

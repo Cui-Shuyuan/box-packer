@@ -554,8 +554,8 @@ static void append_prepared_minkowski_planes(vector<Plane>& planes, const Polygo
 // solid's Minkowski forbidden region need to be clipped; every other cell is
 // copied unchanged. Cell bounds are cached once per solid and support data is
 // precomputed per arrangement / per reflected piece.
-static Result at_angle_local_cells(const Polygon& outer, const Pieces& moving, const Pieces& solids,
-                                   cavity_filter::Window room, double angle, double guard, Budget* budget,
+static Result at_angle_local_cells(const Pieces& moving, const Pieces& solids, cavity_filter::Window room,
+                                   double angle, double guard, Budget* budget,
                                    const vector<Bounds>& solid_bounds, const SolidBoxIndex& solid_index,
                                    const PreparedExactGeometry* exact_geometry) {
     if (moving.empty())
@@ -677,7 +677,7 @@ static Result at_angle(const Polygon& outer, const Pieces& moving, const Pieces&
         solid_bounds = &local_solid_bounds;
     }
     if (prepared_solid_index && prepared_solid_index->size() == solids.size())
-        return at_angle_local_cells(outer, moving, solids, room, angle, guard, budget, *solid_bounds,
+        return at_angle_local_cells(moving, solids, room, angle, guard, budget, *solid_bounds,
                                     *prepared_solid_index, prepared_exact_geometry);
     Pieces domain{rectangle(room)};
     Bounds domain_bounds{room.lo.x, room.hi.x, room.lo.y, room.hi.y};
@@ -2267,7 +2267,7 @@ static Result any_yaw(const Polygon& outer, const Pieces& moving, const Pieces& 
 struct Obstacle {
     const Poly* footprint;
     double bottom, top;
-    mutable optional<Pieces> pieces;
+    mutable optional<Pieces> pieces{};
 };
 
 static inline Result check(const Poly& poly, const Pieces& moving, double height, cavity_filter::Window room,

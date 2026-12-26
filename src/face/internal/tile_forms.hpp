@@ -109,17 +109,17 @@ struct PreparedContactFaces {
 struct Form {
     Poly poly;
     double height;
-    vector<SideFace> fitted;
-    vector<cavity_filter::Window> local_cover;
-    cavity_shape::Dimensions cavity_dimensions;
-    optional<cavity_nofit::Pieces> nofit_pieces;
+    vector<SideFace> fitted{};
+    vector<cavity_filter::Window> local_cover{};
+    cavity_shape::Dimensions cavity_dimensions{};
+    optional<cavity_nofit::Pieces> nofit_pieces{};
     double nofit_inner_radius = 0;
     // Candidate-generation features in the same local frame as poly.  Null
     // means fall back to raw contour edges.
-    shared_ptr<const ContourFeatureSet> contour_features;
+    shared_ptr<const ContourFeatureSet> contour_features{};
     bool covers_equivalent_flip = false;
-    vector<Vec2> support_hull; // convex outer vertices for support-function clips
-    optional<PreparedContactFaces> contact_faces;
+    vector<Vec2> support_hull{}; // convex outer vertices for support-function clips
+    optional<PreparedContactFaces> contact_faces{};
 };
 struct FeatureContactSet {
     vector<ContactPrimitive> primitives;
@@ -135,7 +135,7 @@ struct WorldTypedContact {
 struct Surface : SideFace {
     double z, top;
     bool wall;
-    optional<double> physical_wall_offset;
+    optional<double> physical_wall_offset{};
     size_t owner = std::numeric_limits<size_t>::max();
 };
 using Layout = vector<Tile>;

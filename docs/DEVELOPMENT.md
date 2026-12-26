@@ -8,9 +8,9 @@
 
 ## Build
 
-The default Makefile and PowerShell builds enable `-Wall`. Keep the CLI
-and C++ tests free of warnings. If you override `CXXFLAGS` or
-`CPP_TEST_CXXFLAGS`, include `-Wall` in the replacement flags.
+The default Makefile and PowerShell builds enable `-Wall -Wextra -Wpedantic`.
+Keep the CLI and C++ tests free of warnings. If you override `CXXFLAGS` or
+`CPP_TEST_CXXFLAGS`, include these options in the replacement flags.
 
 ### Linux
 
@@ -23,7 +23,7 @@ The output is `bin/cavity-packer`.
 Useful overrides:
 
 ```bash
-make CXX=clang++ CXXFLAGS='-std=c++20 -Wall -O2 -g -pthread' cavity-packer
+make CXX=clang++ CXXFLAGS='-std=c++20 -Wall -Wextra -Wpedantic -O2 -g -pthread' cavity-packer
 make BIN=./cavity-packer cavity-packer
 ```
 
